@@ -59,9 +59,9 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
             var updatedCount = 0
 
             try {
-                // Inspect valid columns in MasterData
+                // Inspect valid canonical columns in MasterData
                 val validCols = mutableSetOf<String>()
-                val colAliasMap = mutableMapOf<String, String>() // friendly -> actual column
+                val colAliasMap = mutableMapOf<String, String>() // lowercase -> actual canonical column name
                 conn.createStatement().use { stmt ->
                     stmt.executeQuery("PRAGMA table_info(MasterData)").use { rs ->
                         while (rs.next()) {
@@ -74,29 +74,77 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                     }
                 }
 
-                // Map friendly names
+                // Friendly name aliases mapping to canonical MasterData columns
                 val friendlyMap = mapOf(
-                    "name" to listOf("employee_name_3", "a4", "name"),
-                    "designation" to listOf("designation_7", "a8", "designation"),
-                    "department" to listOf("department_8", "a9", "department"),
-                    "branch" to listOf("branch_name_9", "a10", "branch", "branchname"),
-                    "phone" to listOf("personal_contact_number_14", "a15", "contact_no"),
-                    "email" to listOf("email61_personal_52", "a53", "email"),
-                    "pan" to listOf("pan_card_no_17", "a18", "pan"),
-                    "aadhaar" to listOf("aadhar_card_no_16", "a17", "aadhaar"),
-                    "bank" to listOf("bank_name_19", "a20", "bank"),
-                    "account" to listOf("bank_account_number_20", "a21", "account_no"),
-                    "ifsc" to listOf("ifsc_code_bank_branch_name_21", "a22", "ifsc")
+                    "name" to "employee_name_3",
+                    "employee_name" to "employee_name_3",
+                    "designation" to "designation_7",
+                    "department" to "department_8",
+                    "branch" to "branch_name_9",
+                    "branch_name" to "branch_name_9",
+                    "branchname" to "branch_name_9",
+                    "doj" to "doj_in_adhikar_10",
+                    "doj_in_adhikar" to "doj_in_adhikar_10",
+                    "present_address" to "present_address_11",
+                    "permanent_address" to "permanent_address_12",
+                    "phone" to "personal_contact_number_14",
+                    "contact_no" to "personal_contact_number_14",
+                    "contact_no_2" to "contact_no_2_15",
+                    "aadhaar" to "aadhar_card_no_16",
+                    "pan" to "pan_card_no_17",
+                    "bank" to "bank_name_19",
+                    "account" to "bank_account_number_20",
+                    "account_no" to "bank_account_number_20",
+                    "ifsc" to "ifsc_code_bank_branch_name_21",
+                    "email" to "email61_personal_52"
+                )
+
+                // a1..a67 short key mappings to canonical columns
+                val aMap = mapOf(
+                    "a1" to "sl_no_1",
+                    "a2" to "sl_no_1",
+                    "a3" to "code_2",
+                    "a4" to "employee_name_3",
+                    "a5" to "fathers_name_4",
+                    "a6" to "gender_5",
+                    "a7" to "dob_6",
+                    "a8" to "designation_7",
+                    "a9" to "department_8",
+                    "a10" to "branch_name_9",
+                    "a11" to "doj_in_adhikar_10",
+                    "a12" to "present_address_11",
+                    "a13" to "permanent_address_12",
+                    "a14" to "highest_educational_qualification_13",
+                    "a15" to "personal_contact_number_14",
+                    "a16" to "contact_no_2_15",
+                    "a17" to "aadhar_card_no_16",
+                    "a18" to "pan_card_no_17",
+                    "a19" to "driving_18",
+                    "a20" to "bank_name_19",
+                    "a21" to "bank_account_number_20",
+                    "a22" to "ifsc_code_bank_branch_name_21",
+                    "a23" to "esi_no_22",
+                    "a24" to "epf_uan_no_23",
+                    "a37" to "slary_37",
+                    "a48" to "salary_code_47",
+                    "a52" to "lender_51",
+                    "a53" to "email61_personal_52",
+                    "a64" to "salaryhistory63"
                 )
 
                 fun resolveColumn(key: String): String? {
                     val k = key.trim().lowercase()
+                    // 1. Direct match in table info
                     if (validCols.contains(k)) return colAliasMap[k]
-                    val candidates = friendlyMap[k]
-                    if (candidates != null) {
-                        for (cand in candidates) {
-                            if (validCols.contains(cand)) return colAliasMap[cand]
-                        }
+                    // 2. Friendly name match
+                    val friendly = friendlyMap[k]
+                    if (friendly != null && validCols.contains(friendly.lowercase())) {
+                        return colAliasMap[friendly.lowercase()]
+                    }
+                    // 3. Short key (a1..a67) match
+                    val mappedA = aMap[k]
+                    if (mappedA != null && validCols.contains(mappedA.lowercase())) {
+                        return colAliasMap[mappedA.lowercase()]
                     }
                     return null
                 }
@@ -108,15 +156,14 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                         continue
                     }
 
-                    // Query existing row matching Code_2, a3, or id
-                    val selectSql = "SELECT * FROM MasterData WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?)) OR UPPER(TRIM(a3)) = UPPER(TRIM(?)) OR UPPER(TRIM(id)) = UPPER(TRIM(?)) LIMIT 1"
+                    // Query existing row strictly matching Code_2 (or fallback to id)
+                    val selectSql = "SELECT * FROM MasterData WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?)) OR UPPER(TRIM(id)) = UPPER(TRIM(?)) LIMIT 1"
                     val existingMap = mutableMapOf<String, String>()
                     var empName = cleanCode
 
                     conn.prepareStatement(selectSql).use { ps ->
                         ps.setString(1, cleanCode)
                         ps.setString(2, cleanCode)
-                        ps.setString(3, cleanCode)
                         ps.executeQuery().use { rs ->
                             if (rs.next()) {
                                 val meta = rs.metaData
@@ -124,7 +171,7 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                                     val col = meta.getColumnName(i).trim().lowercase()
                                     val v = rs.getString(i)?.trim().orEmpty()
                                     existingMap[col] = v
-                                    if (col in setOf("employee_name_3", "a4", "name")) {
+                                    if (col in setOf("employee_name_3", "name")) {
                                         if (v.isNotBlank()) empName = v
                                     }
                                 }
@@ -142,8 +189,8 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
 
                     for ((rawCol, rawVal) in row.updates) {
                         val colLower = rawCol.trim().lowercase()
-                        // Block changes to Code_2 / a3 / id
-                        if (colLower in setOf("code_2", "a3", "code", "id", "sl_no_1", "a1", "a2")) {
+                        // Block changes to Code_2 / code / id
+                        if (colLower in setOf("code_2", "a3", "code", "id")) {
                             errors.add("Update blocked for primary identity column '$rawCol' on code '$cleanCode'")
                             continue
                         }
@@ -167,15 +214,16 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                         previews.add(RowDiffPreview(code = cleanCode, employeeName = empName, diffs = diffs))
 
                         if (!req.dryRun && validUpdates.isNotEmpty()) {
-                            val setClause = validUpdates.keys.joinToString(", ") { "\"$it\" = ?" }
-                            val updateSql = "UPDATE MasterData SET $setClause WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?)) OR UPPER(TRIM(a3)) = UPPER(TRIM(?)) OR UPPER(TRIM(id)) = UPPER(TRIM(?))"
+                            // Properly quote column names (handling spaces like "ID prepare")
+                            val setClause = validUpdates.keys.joinToString(", ") { colName ->
+                                if (colName.contains(" ")) "\"$colName\" = ?" else "\"$colName\" = ?"
+                            }
+                            val updateSql = "UPDATE MasterData SET $setClause WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?))"
                             conn.prepareStatement(updateSql).use { ps ->
                                 var idx = 1
                                 for (v in validUpdates.values) {
                                     ps.setString(idx++, v)
                                 }
-                                ps.setString(idx++, cleanCode)
-                                ps.setString(idx++, cleanCode)
                                 ps.setString(idx, cleanCode)
                                 ps.executeUpdate()
                             }
