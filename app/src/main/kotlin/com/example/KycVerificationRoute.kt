@@ -96,6 +96,22 @@ object KycDocumentVerifier {
         }
     }
 
+    private fun resizeImageIfNeeded(img: BufferedImage, maxDim: Int = 1600): BufferedImage {
+        val w = img.width
+        val h = img.height
+        if (w <= maxDim && h <= maxDim) return img
+
+        val scale = if (w > h) maxDim.toDouble() / w else maxDim.toDouble() / h
+        val newW = (w * scale).toInt()
+        val newH = (h * scale).toInt()
+
+        val resized = BufferedImage(newW, newH, BufferedImage.TYPE_INT_RGB)
+        val g2d = resized.createGraphics()
+        g2d.drawImage(img, 0, 0, newW, newH, null)
+        g2d.dispose()
+        return resized
+    }
+
     /**
      * Unzips .zip archives recursively (max depth 2, max 25 MB uncompressed) and runs Pass 1.
      */
@@ -164,7 +180,10 @@ object KycDocumentVerifier {
                     }
                     lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") -> {
                         val img: BufferedImage? = ImageIO.read(ByteArrayInputStream(bytes))
-                        if (img != null) ocr.doOCR(img) else ""
+                        if (img != null) {
+                            val processedImg = resizeImageIfNeeded(img, 1600)
+                            ocr.doOCR(processedImg)
+                        } else ""
                     }
                     lower.endsWith(".txt") || lower.endsWith(".csv") -> {
                         engine = "PlainText"
