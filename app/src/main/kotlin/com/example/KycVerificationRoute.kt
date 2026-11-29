@@ -97,12 +97,15 @@ object KycDocumentVerifier {
     }
 
     /**
-     * Unzips .zip archives recursively and runs Pass 1 (PDFBox + Tesseract OCR).
+     * Unzips .zip archives recursively (max depth 2, max 25 MB uncompressed) and runs Pass 1.
      */
     fun extractFilesAndTextPass1(rawFiles: List<Pair<String, ByteArray>>): List<ExtractedDocPayload> {
         val flattenedFiles = mutableListOf<Pair<String, ByteArray>>()
+        var totalUncompressedBytes = 0L
+        val maxBytes = 25L * 1024 * 1024 // 25 MB
 
-        fun collect(fileName: String, bytes: ByteArray) {
+        fun collect(fileName: String, bytes: ByteArray, depth: Int) {
+            if (depth > 2) return
             val lower = fileName.lowercase().trim()
             if (lower.endsWith(".zip")) {
                 ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
@@ -116,19 +119,32 @@ object KycDocumentVerifier {
                         ) {
                             val out = ByteArrayOutputStream()
                             zis.copyTo(out)
-                            collect(entryName, out.toByteArray())
+                            val entryBytes = out.toByteArray()
+                            totalUncompressedBytes += entryBytes.size
+                            if (totalUncompressedBytes > maxBytes) {
+                                throw RuntimeException("ZIP extraction exceeded maximum uncompressed limit of 25 MB")
+                            }
+                            collect(entryName, entryBytes, depth + 1)
                         }
                         zis.closeEntry()
                         entry = zis.nextEntry
                     }
                 }
             } else {
+                totalUncompressedBytes += bytes.size
+                if (totalUncompressedBytes > maxBytes) {
+                    throw RuntimeException("ZIP extraction exceeded maximum uncompressed limit of 25 MB")
+                }
                 flattenedFiles.add(fileName to bytes)
             }
         }
 
         for ((name, bytes) in rawFiles) {
-            collect(name, bytes)
+            totalUncompressedBytes += bytes.size
+            if (totalUncompressedBytes > maxBytes) {
+                throw RuntimeException("Upload exceeded maximum uncompressed limit of 25 MB")
+            }
+            collect(name, bytes, 0)
         }
 
         val ocr = createOcrEngine()
@@ -247,7 +263,10 @@ object KycDocumentVerifier {
             conn.outputStream.use { it.write(requestJson.toByteArray(Charsets.UTF_8)) }
 
             if (conn.responseCode != 200) {
-                println("Gemini OCR fallback HTTP ${conn.responseCode} for ${doc.fileName}")
+                val errorMsg = try {
+                    conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                } catch (_: Exception) { "" }
+                println("Gemini OCR fallback HTTP ${conn.responseCode} for ${doc.fileName}: $errorMsg")
                 return ""
             }
 
@@ -380,7 +399,7 @@ object KycDocumentVerifier {
             val rawText = doc.extractedText
             val cleanFile = fileName.lowercase()
             val strippedLen = rawText.replace(Regex("\\s+"), "").length
-            val unreadable = strippedLen < 25
+            val unreadable = strippedLen < 25 && !fileName.lowercase().endsWith(".webp")
             val matchedInThisFile = mutableListOf<String>()
 
             if (unreadable) {
@@ -564,16 +583,18 @@ fun Route.kycVerificationRoutes(dbConnectionProvider: () -> Connection) {
                 return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "No files uploaded (attach image, PDF, or ZIP)"))
             }
 
-            val master = dbConnectionProvider().use { conn ->
-                KycDocumentVerifier.fetchMasterRecord(conn, empCode)
-            } ?: return@post call.respond(HttpStatusCode.NotFound, mapOf("error" to "Employee $empCode not found in MasterData"))
-
             val verificationResult = withContext(Dispatchers.IO) {
+                val master = dbConnectionProvider().use { conn ->
+                    KycDocumentVerifier.fetchMasterRecord(conn, empCode)
+                } ?: throw IllegalArgumentException("Employee $empCode not found in MasterData")
+
                 val pass1Docs = KycDocumentVerifier.extractFilesAndTextPass1(uploadedFiles)
                 KycDocumentVerifier.verifyDocumentsWithFallback(master, pass1Docs)
             }
 
             call.respond(HttpStatusCode.OK, verificationResult)
+        } catch (e: IllegalArgumentException) {
+            call.respond(HttpStatusCode.NotFound, mapOf("error" to (e.message ?: "Employee not found")))
         } catch (e: Exception) {
             e.printStackTrace()
             call.respond(
