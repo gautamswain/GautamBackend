@@ -101,10 +101,6 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                     return null
                 }
 
-                if (!req.dryRun) {
-                    conn.autoCommit = false
-                }
-
                 for (row in req.rows) {
                     val cleanCode = row.code.trim()
                     if (cleanCode.isBlank()) {
@@ -112,14 +108,15 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                         continue
                     }
 
-                    // Query existing row
-                    val selectSql = "SELECT * FROM MasterData WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?)) OR UPPER(TRIM(id)) = UPPER(TRIM(?)) LIMIT 1"
+                    // Query existing row matching Code_2, a3, or id
+                    val selectSql = "SELECT * FROM MasterData WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?)) OR UPPER(TRIM(a3)) = UPPER(TRIM(?)) OR UPPER(TRIM(id)) = UPPER(TRIM(?)) LIMIT 1"
                     val existingMap = mutableMapOf<String, String>()
                     var empName = cleanCode
 
                     conn.prepareStatement(selectSql).use { ps ->
                         ps.setString(1, cleanCode)
                         ps.setString(2, cleanCode)
+                        ps.setString(3, cleanCode)
                         ps.executeQuery().use { rs ->
                             if (rs.next()) {
                                 val meta = rs.metaData
@@ -170,15 +167,16 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                         previews.add(RowDiffPreview(code = cleanCode, employeeName = empName, diffs = diffs))
 
                         if (!req.dryRun && validUpdates.isNotEmpty()) {
-                            val setClause = validUpdates.keys.joinToString(", ") { "$it = ?" }
-                            val updateSql = "UPDATE MasterData SET $setClause WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?)) OR UPPER(TRIM(id)) = UPPER(TRIM(?))"
+                            val setClause = validUpdates.keys.joinToString(", ") { "\"$it\" = ?" }
+                            val updateSql = "UPDATE MasterData SET $setClause WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?)) OR UPPER(TRIM(a3)) = UPPER(TRIM(?)) OR UPPER(TRIM(id)) = UPPER(TRIM(?))"
                             conn.prepareStatement(updateSql).use { ps ->
                                 var idx = 1
                                 for (v in validUpdates.values) {
                                     ps.setString(idx++, v)
                                 }
-                                ps.setString(validUpdates.size + 1, cleanCode)
-                                ps.setString(validUpdates.size + 2, cleanCode)
+                                ps.setString(idx++, cleanCode)
+                                ps.setString(idx++, cleanCode)
+                                ps.setString(idx, cleanCode)
                                 ps.executeUpdate()
                             }
                             updatedCount++
@@ -186,9 +184,7 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                     }
                 }
 
-                if (!req.dryRun) {
-                    conn.commit()
-                    conn.autoCommit = true
+                if (!req.dryRun && updatedCount > 0) {
                     // Refresh reports table in background
                     ReportMeService.triggerAsync()
                 }
@@ -204,16 +200,13 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                 )
                 call.respond(HttpStatusCode.OK, resp)
             } catch (e: Exception) {
-                if (!req.dryRun) {
-                    try { conn.rollback(); conn.autoCommit = true } catch (_: Exception) {}
-                }
                 try { conn.close() } catch (_: Exception) {}
                 e.printStackTrace()
-                call.respond(HttpStatusCode.InternalServerError, mapOf("error" to (e.localizedMessage ?: e.message ?: "MasterData update failed")))
+                call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "MasterData update failed: ${e.message}"))
             }
         } catch (e: Exception) {
             e.printStackTrace()
-            call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.localizedMessage ?: "Invalid update request payload")))
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to "MasterData update failed: ${e.message}"))
         }
     }
 }
