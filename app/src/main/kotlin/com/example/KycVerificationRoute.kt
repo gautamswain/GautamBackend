@@ -55,7 +55,8 @@ data class KycVerificationResponse(
     val statusMap: Map<String, String>,
     val verifiedSummary: String,
     val alerts: List<String>,
-    val filesProcessed: List<FileOcrDetail>
+    val filesProcessed: List<FileOcrDetail>,
+    val extractedData: Map<String, String> = emptyMap()
 )
 
 data class ExtractedDocPayload(
@@ -404,6 +405,11 @@ object KycDocumentVerifier {
         var interOk = false
         var policeOk = false
 
+        var extractedPan = ""
+        var extractedAadhaar = ""
+        var extractedIfsc = ""
+        var extractedAccount = ""
+
         val alerts = mutableListOf<String>()
         val fileDetails = mutableListOf<FileOcrDetail>()
 
@@ -447,6 +453,43 @@ object KycDocumentVerifier {
                 if (isBiodataPage) {
                     biodataOk = true
                     matchedInThisFile.add("Biodata")
+                }
+
+                if (!isBiodataPage) {
+                    if (extractedPan.isBlank()) {
+                        val panMatcher = Regex("\\b([A-Z]{5}[0-9]{4}[A-Z])\\b").find(pageText)
+                        if (panMatcher != null) {
+                            extractedPan = panMatcher.groupValues[1]
+                        }
+                    }
+
+                    if (extractedAadhaar.isBlank()) {
+                        val aadhaarMatcher = Regex("\\b([2-9][0-9]{3}[\\s\\-]?[0-9]{4}[\\s\\-]?[0-9]{4})\\b").find(pageText)
+                        if (aadhaarMatcher != null) {
+                            val digits = aadhaarMatcher.groupValues[1].replace(Regex("\\D"), "")
+                            if (digits.length == 12) {
+                                val last4 = digits.takeLast(4)
+                                extractedAadhaar = "XXXX-XXXX-$last4"
+                            }
+                        }
+                    }
+
+                    if (extractedIfsc.isBlank()) {
+                        val ifscMatcher = Regex("\\b([A-Z]{4}0[A-Z0-9]{6})\\b").find(pageText)
+                        if (ifscMatcher != null) {
+                            extractedIfsc = ifscMatcher.groupValues[1]
+                        }
+                    }
+
+                    if (extractedAccount.isBlank()) {
+                        val hasBankMarker = Regex("\\b(?:passbook|cancelled\\s+cheque|cheque|account\\s+statement|cif|micr|ifsc|savings|current\\s+account|branch\\s+code|customer\\s+id|bank|a/c|account\\s+no)\\b", RegexOption.IGNORE_CASE).containsMatchIn(pageText)
+                        if (hasBankMarker) {
+                            val accMatcher = Regex("\\b([0-9]{9,18})\\b").find(pageText)
+                            if (accMatcher != null) {
+                                extractedAccount = accMatcher.groupValues[1]
+                            }
+                        }
+                    }
                 }
 
                 if (!panOk && !isBiodataPage && master.pan.length == 10 && upperNorm.contains(master.pan)) {
@@ -556,13 +599,20 @@ object KycDocumentVerifier {
             "policeVerification" to if (policeOk) "Police verification verified OK" else "Police verification missing"
         )
 
+        val extractedData = mutableMapOf<String, String>()
+        if (extractedPan.isNotBlank()) extractedData["pan"] = extractedPan
+        if (extractedAadhaar.isNotBlank()) extractedData["aadhaar"] = extractedAadhaar
+        if (extractedIfsc.isNotBlank()) extractedData["ifscCode"] = extractedIfsc
+        if (extractedAccount.isNotBlank()) extractedData["accountNumber"] = extractedAccount
+
         return KycVerificationResponse(
             code = master.code,
             employeeName = master.name,
             statusMap = statusMap,
             verifiedSummary = statusMap.values.joinToString(", "),
             alerts = alerts,
-            filesProcessed = fileDetails
+            filesProcessed = fileDetails,
+            extractedData = extractedData
         )
     }
 }
