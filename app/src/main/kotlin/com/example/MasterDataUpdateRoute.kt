@@ -22,7 +22,7 @@ data class MasterDataUpdateRow(
 @Serializable
 data class MasterDataUpdateRequest(
     val rows: List<MasterDataUpdateRow>,
-    val dryRun: Boolean = true
+    val dryRun: Boolean = false
 )
 
 @Serializable
