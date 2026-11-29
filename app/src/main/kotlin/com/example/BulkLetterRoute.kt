@@ -171,6 +171,25 @@ data class BulkLetterTemplateConfig(
     val recupdate: String = ""
 )
 
+fun formatAddressForLetter(rawAddress: String): String {
+    val clean = rawAddress.trim()
+    if (clean.isBlank()) return ""
+
+    if (clean.contains("|") || clean.contains("!")) {
+        return clean.replace(Regex("\\s*[|!]\\s*"), "\n")
+    }
+
+    if (Regex("(?i),\\s*(Dist-?)").containsMatchIn(clean)) {
+        return clean.replace(Regex("(?i),\\s*(Dist-?)"), ",\n$1")
+    }
+
+    if (Regex("(?i),\\s*(Pin-?)").containsMatchIn(clean)) {
+        return clean.replace(Regex("(?i),\\s*(Pin-?)"), ",\n$1")
+    }
+
+    return clean
+}
+
 object BulkLetterService {
 
     private val istZone: ZoneId = ZoneId.of("Asia/Kolkata")
@@ -477,6 +496,7 @@ object BulkLetterService {
         val promotedDesigVal = row.promoTo?.takeIf { it.isNotBlank() } ?: emp.designation.ifBlank { "Promoted Designation Missing" }
 
         val effectiveAddress = row.address?.takeIf { it.isNotBlank() } ?: emp.presentAddress
+        val formattedAddress = formatAddressForLetter(effectiveAddress)
         val effectiveDolOrWef = row.dol?.takeIf { it.isNotBlank() }
             ?: row.wef?.takeIf { it.isNotBlank() }
             ?: resolvedWef.takeIf { it.isNotBlank() }
@@ -529,7 +549,7 @@ object BulkLetterService {
 
         val probVal = probationPeriod.ifBlank { "Probation Period Missing" }
         val fatherVal = emp.fatherName.ifBlank { "Father's Name Missing" }
-        val addrVal = effectiveAddress.ifBlank { "Address Missing" }
+        val addrVal = formattedAddress.ifBlank { "Address Missing" }
         val mobVal = emp.mobileNo.ifBlank { "Mobile No Missing" }
         val respBrVal = responsibleBranches.ifBlank { emp.branch.ifBlank { "Branch Missing" } }
         val intDateVal = effectiveInterviewDate.ifBlank { "Interview Date Missing" }
@@ -549,7 +569,7 @@ object BulkLetterService {
             .replace("{10}", mapper(wefVal))
             .replace("{13}", mapper(probVal))
             .replace("{14}", mapper(fatherVal))
-            .replace("{15}", mapper(addrVal))
+            .replace("{15}", mapper(addrVal).replace("\n", "<br/>"))
             .replace("{16}", mapper(mobVal))
             .replace("{17}", mapper(emp.heShe))
             .replace("{18}", mapper(emp.hisHer))

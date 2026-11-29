@@ -51,7 +51,8 @@ object LetterIssueService {
                 } catch (_: Exception) {}
 
                 val fname = rs.getString("fathers_name_4") ?: ""
-                val address = rs.getString("present_address_11") ?: ""
+                val rawAddress = rs.getString("present_address_11") ?: ""
+                val address = formatAddressForLetter(rawAddress).replace("\n", "<br/>")
                 val mobile = rs.getString("personal_contact_number_14") ?: ""
                 val gender = (rs.getString("gender_5") ?: "").lowercase()
                 
