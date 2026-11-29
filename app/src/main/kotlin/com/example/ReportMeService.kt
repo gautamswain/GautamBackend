@@ -3,6 +3,9 @@ package com.example
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import java.net.HttpURLConnection
+import java.net.URI
 import java.sql.Connection
 import java.sql.ResultSet
 
@@ -544,46 +547,87 @@ object ReportMeService { // { #1 (L1) - object ReportMeService
         return changeItems
     } // } #54 (L1) - fun compareLastSalaryWithMasterAndBuildChanges
 
-    fun generateAndSaveReport(conn: Connection, x: String, y: String, fieldName: String = "a") {
-    val allowedCols = setOf("a", "b", "c", "d", "e", "f", "g", "h", "i")
-    if (fieldName !in allowedCols) return
+    private fun executeTursoHttpSql(sql: String, args: List<String> = emptyList()): Pair<Boolean, String> { // { #82 (L1) - fun executeTursoHttpSql
+        val rawUrl = System.getenv("TURSO_DATABASE_URL")?.trim().orEmpty()
+            .ifBlank { "https://adhikarhr-gautamswain.aws-ap-south-1.turso.io" }
+        val authToken = System.getenv("TURSO_AUTH_TOKEN")?.trim().orEmpty()
+            .ifBlank { throw IllegalStateException("TURSO_AUTH_TOKEN missing") }
 
-    try {
-        conn.createStatement().use { stmt ->
-            try {
-                stmt.execute("ALTER TABLE reports ADD COLUMN $fieldName TEXT")
-            } catch (_: Exception) {
-                // Column already exists
-            }
-        }
+        val host = rawUrl
+            .removePrefix("jdbc:sqlite:")
+            .removePrefix("jdbc:dbeaver:libsql:")
+            .removePrefix("libsql://")
+            .removePrefix("https://")
+            .split("]").first().trim().trimEnd('/')
 
-        var exists = false
-        conn.prepareStatement("SELECT COUNT(*) FROM reports WHERE id = ?").use { checkStmt ->
-            checkStmt.setString(1, x)
-            checkStmt.executeQuery().use { rs ->
-                if (rs.next()) exists = rs.getInt(1) > 0
-            }
-        }
+        val endpoint = "https://$host/v2/pipeline"
 
-        if (exists) {
-            conn.prepareStatement("UPDATE reports SET $fieldName = ? WHERE id = ?").use { updateStmt ->
-                updateStmt.setString(1, y)
-                updateStmt.setString(2, x)
-                updateStmt.executeUpdate()
-            }
-        } else {
-            conn.prepareStatement("INSERT INTO reports (id, cr, $fieldName) VALUES (?, 'm', ?)").use { insertStmt ->
-                insertStmt.setString(1, x)
-                insertStmt.setString(2, y)
-                insertStmt.executeUpdate()
-            }
+        val argsJson = args.joinToString(",") { arg ->
+            val escaped = JsonPrimitive(arg).toString()
+            """{"type":"text","value":$escaped}"""
         }
-        println("REPORTME SAVE OK: id=$x, col=$fieldName, len=${y.length}")
-    } catch (e: Exception) {
-        println("REPORTME SAVE ERROR (id=$x, col=$fieldName): ${e.message}")
-        e.printStackTrace()
-    }
-}
+        val escapedSql = JsonPrimitive(sql).toString()
+        val bodyPayload = """
+            {
+              "requests": [
+                { "type": "execute", "stmt": { "sql": $escapedSql, "args": [$argsJson] } },
+                { "type": "close" }
+              ]
+            }
+        """.trimIndent()
+
+        val url = URI(endpoint).toURL()
+        val conn = (url.openConnection() as HttpURLConnection).apply { // { #83 (L2) - apply
+            requestMethod = "POST"
+            connectTimeout = 15000
+            readTimeout = 15000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $authToken")
+            setRequestProperty("Content-Type", "application/json")
+        } // } #83 (L2) - apply
+
+        conn.outputStream.use { it.write(bodyPayload.toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        val resp = try {
+            (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+        } catch (_: Exception) { "" }
+
+        val hasSqlError = resp.contains("\"type\":\"error\"") || code !in 200..299
+        return (!hasSqlError) to resp
+    } // } #82 (L1) - fun executeTursoHttpSql
+
+    fun generateAndSaveReport(conn: Connection, x: String, y: String, fieldName: String = "a") { // { #84 (L1) - fun generateAndSaveReport
+        val allowedCols = setOf("a", "b", "c", "d", "e", "f", "g", "h", "i")
+        if (fieldName !in allowedCols) return
+
+        try { // { #85 (L2) - try
+            var exists = false
+            conn.prepareStatement("SELECT COUNT(*) FROM reports WHERE id = ?").use { checkStmt -> // { #86 (L3) - checkStmt.use
+                checkStmt.setString(1, x)
+                checkStmt.executeQuery().use { rs -> // { #87 (L4) - rs.use
+                    if (rs.next()) exists = rs.getInt(1) > 0
+                } // } #87 (L4) - rs.use
+            } // } #86 (L3) - checkStmt.use
+
+            executeTursoHttpSql("ALTER TABLE reports ADD COLUMN $fieldName TEXT", emptyList())
+
+            val (ok, resp) = if (exists) { // { #88 (L3) - if exists
+                executeTursoHttpSql("UPDATE reports SET $fieldName = ? WHERE id = ?", listOf(y, x))
+            } else { // } #88 (L3) - if exists / { #89 (L3) - else
+                executeTursoHttpSql("INSERT INTO reports (id, cr, $fieldName) VALUES (?, 'm', ?)", listOf(x, y))
+            } // } #89 (L3) - else
+
+            if (ok) { // { #90 (L3) - if ok
+                println("REPORTME SAVE OK: id=$x, col=$fieldName, len=${y.length}")
+            } else { // } #90 (L3) - if ok / { #91 (L3) - else
+                println("REPORTME SAVE ERROR (id=$x, col=$fieldName): $resp")
+            } // } #91 (L3) - else
+        } catch (e: Exception) { // } #85 (L2) - try / { #92 (L2) - catch Exception
+            println("REPORTME SAVE ERROR (id=$x, col=$fieldName): ${e.message}")
+            e.printStackTrace()
+        } // } #92 (L2) - catch Exception
+    } // } #84 (L1) - fun generateAndSaveReport
 
     fun generateAndSaveReport(conn: Connection): ReportResult = processAndSave(conn)
 
