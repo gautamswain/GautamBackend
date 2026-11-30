@@ -63,19 +63,21 @@ object LetterPdfService {
         val hasOwnHeader = formattedHtmlBody.contains("Ref No", ignoreCase = true) ||
             formattedHtmlBody.contains("Dept", ignoreCase = true) ||
             formattedHtmlBody.contains("Date:", ignoreCase = true) ||
+            formattedHtmlBody.contains("Date-", ignoreCase = true) ||
+            formattedHtmlBody.contains("APPOINTMENT LETTER", ignoreCase = true) ||
+            formattedHtmlBody.contains("OFFER LETTER", ignoreCase = true) ||
             formattedHtmlBody.contains("Adhikar Finance", ignoreCase = true)
 
         val headerBlock = if (hasOwnHeader) {
             ""
         } else {
             """
-            <div style="text-align: center; margin-bottom: 10px; border-bottom: 2px solid #E65100; padding-bottom: 5px;">
+            <div style="text-align: center; margin-bottom: 10px; padding-bottom: 5px;">
                 <img src="${BrandAssets.logoDataUri}" alt="Adhikar Logo" style="height: 40px; width: auto;" />
                 <div style="font-size: 14px; font-weight: bold; color: #E65100; margin-top: 4px;">Adhikar Finance</div>
             </div>
             <table class="meta-table">
                 <tr>
-                    <td style="text-align:left;">Ref No: $refNo</td>
                     <td style="text-align:right;">Date: $date</td>
                 </tr>
             </table>

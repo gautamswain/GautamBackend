@@ -1371,7 +1371,7 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
 
                         val pdfBytes = LetterPdfService.generateLetterPdf(
                             formattedHtmlBody = finalHtmlBody,
-                            refNo = "ADH/HR/${empData.code}/${index + 1}",
+                            refNo = "",
                             date = effectiveLetterDate,
                             secretCode = secretCode
                         )
