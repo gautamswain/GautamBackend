@@ -10,7 +10,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 import java.net.HttpURLConnection
-import java.net.URL
 import java.sql.Connection
 import java.util.Locale
 
@@ -437,19 +436,25 @@ fun Route.commentsQueueRoute() {
 
             val dojVal = DateUtils.toExcelSerial(wef_or_doj(detailsObj))
 
+            val tempConn = TursoDatabaseService.getConnection()
+            val designationVal = try {
+                if (tempConn != null) resolveDesignationFromDb(tempConn, designation) else designation
+            } finally {
+                try { tempConn?.close() } catch (_: Exception) {}
+            }
+
             val insertMasterSql = """
                 INSERT INTO MasterData (
                     sl_no_1, Code_2, employee_name_3, fathers_name_4, gender_5, dob_6, designation_7, department_8, branch_name_9, 
                     doj_in_adhikar_10, present_address_11, permanent_address_12, highest_educational_qualification_13, 
                     personal_contact_number_14, contact_no_2_15, aadhar_card_no_16, pan_card_no_17, bank_name_19, 
-                    bank_account_number_20, ifsc_code_bank_branch_name_21, esi_no_22, epf_uan_no_23, company_experience_51, 
-                    interviewd_by_56, email61_personal_52, emp_status_35, emp_status_temp_36, slary_37
+                    bank_account_number_20, ifsc_code_bank_branch_name_21, esi_no_22, epf_uan_no_23,
+                    company_name_starting_from_current_to_old_26, designationbackcompany_27,
+                    interviewed_31, email61_personal_52, emp_status_35, emp_status_temp_36, slary_37
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '1', '1', '1'
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '1', '1', '1'
                 )
             """.trimIndent()
-
-            val designationVal = resolveDesignationFromDb(TursoDatabaseService.getConnection() ?: conn, designation)
 
             val masterArgs = listOf(
                 nextSlNo.toString(),
@@ -474,8 +479,9 @@ fun Route.commentsQueueRoute() {
                 str("ifsc_code", "ifscCode"),
                 str("esi"),
                 str("uan_no", "uanNo"),
-                str("company_experience", "companyExperience"),
-                str("interviewd_by", "interviewdBy"),
+                str("company_experience", "companyExperience", "company_name_starting_from_current_to_old_26"),
+                str("designationbackcompany", "designationbackcompany_27"),
+                str("interviewd_by", "interviewdBy", "interviewed_31"),
                 str("email")
             )
 
