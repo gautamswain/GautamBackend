@@ -5,7 +5,6 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.http.*
 import io.ktor.server.request.*
-import io.ktor.util.pipeline.*
 import java.io.File
 import java.time.LocalDate
 import java.time.ZoneId
@@ -70,7 +69,7 @@ fun Route.currentStaffReportRouting() {
         }
     }
 
-    suspend fun PipelineContext<Unit, ApplicationCall>.handleStaffCsv() {
+    val handleStaffCsv: suspend RoutingContext.() -> Unit = {
         try {
             val excludeSet = mutableSetOf<String>()
 
@@ -271,6 +270,6 @@ fun Route.currentStaffReportRouting() {
         }
     }
 
-    get("/api/turso/download-staff-csv") { handleStaffCsv() }
-    post("/api/turso/download-staff-csv") { handleStaffCsv() }
+    get("/api/turso/download-staff-csv", handleStaffCsv)
+    post("/api/turso/download-staff-csv", handleStaffCsv)
 }

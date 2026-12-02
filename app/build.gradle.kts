@@ -32,13 +32,17 @@ dependencies {
     implementation("io.ktor:ktor-serialization-kotlinx-json-jvm:2.3.10")
     implementation("io.ktor:ktor-server-cors-jvm:2.3.10")
     implementation("io.ktor:ktor-server-compression-jvm:2.3.10")
+    implementation("io.ktor:ktor-server-sse:2.3.10")
+    implementation("io.modelcontextprotocol:kotlin-sdk-server:0.16.0")
+    implementation("io.modelcontextprotocol:kotlin-sdk-client:0.16.0")
 
     // Logging Plugins
     implementation("io.ktor:ktor-server-call-logging-jvm:2.3.10")
     implementation("ch.qos.logback:logback-classic:1.4.14")
 
-    // Google Sheets API & OAuth Credentials
+    // Google Sheets & Gmail API & OAuth Credentials
     implementation("com.google.apis:google-api-services-sheets:v4-rev20220927-2.0.0")
+    implementation("com.google.apis:google-api-services-gmail:v1-rev20220404-2.0.0")
 
     // Official Google GenAI SDK
     implementation("com.google.genai:google-genai:1.0.0")
