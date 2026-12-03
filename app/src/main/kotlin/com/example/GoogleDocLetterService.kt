@@ -84,6 +84,7 @@ object GoogleDocLetterService {
             // 3. Execute batchUpdate replaceAllText for all text placeholders
             val textRequests = buildJsonArray {
                 for ((placeholder, value) in replacements) {
+                    if (placeholder == "{x}") continue
                     addJsonObject {
                         putJsonObject("replaceAllText") {
                             putJsonObject("containsText") {
@@ -113,6 +114,33 @@ object GoogleDocLetterService {
 
             // 4. Find all {x1} occurrences and replace each with a QR Code image
             replacePlaceholderWithQrCode(copiedDocId, "{x1}", passcode, accessToken)
+
+            // Replace {x} only after {x1} has been removed as an image placeholder.
+            val passcodeRequest = buildJsonObject {
+                putJsonArray("requests") {
+                    addJsonObject {
+                        putJsonObject("replaceAllText") {
+                            putJsonObject("containsText") {
+                                put("text", "{x}")
+                                put("matchCase", false)
+                            }
+                            put("replaceText", passcode)
+                        }
+                    }
+                }
+            }.toString()
+            val passcodeReq = HttpRequest.newBuilder()
+                .uri(URI.create("https://docs.googleapis.com/v1/documents/$copiedDocId:batchUpdate"))
+                .header("Authorization", "Bearer $accessToken")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(passcodeRequest, StandardCharsets.UTF_8))
+                .build()
+            val passcodeResp = httpClient.send(passcodeReq, HttpResponse.BodyHandlers.ofString())
+            if (passcodeResp.statusCode() !in 200..299) {
+                throw RuntimeException(
+                    "Docs passcode replace failed (${passcodeResp.statusCode()}): ${passcodeResp.body()}"
+                )
+            }
 
             // 5. Export the populated Google Doc as PDF
             val exportReq = HttpRequest.newBuilder()
