@@ -125,10 +125,6 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
             }
 
             val conn = dbConnectionProvider()
-            if (conn == null) {
-                call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "Database connection failed"))
-                return@post
-            }
 
             val previews = mutableListOf<RowDiffPreview>()
             val errors = mutableListOf<String>()

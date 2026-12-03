@@ -8,7 +8,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
 import kotlin.time.Duration.Companion.seconds
 
 @Serializable
@@ -58,7 +58,7 @@ object GeminiService {
     }
 
     private fun postJsonHttp(endpoint: String, jsonBody: String): Pair<Int, String> {
-        val url = URL(endpoint)
+        val url = URI(endpoint).toURL()
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 10_000

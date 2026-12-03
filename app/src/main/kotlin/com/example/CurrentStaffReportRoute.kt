@@ -5,6 +5,7 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.http.*
 import io.ktor.server.request.*
+import io.ktor.util.pipeline.PipelineContext
 import java.io.File
 import java.time.LocalDate
 import java.time.ZoneId
@@ -69,7 +70,7 @@ fun Route.currentStaffReportRouting() {
         }
     }
 
-    val handleStaffCsv: suspend RoutingContext.() -> Unit = {
+    val handleStaffCsv: suspend PipelineContext<Unit, ApplicationCall>.(Unit) -> Unit = {
         try {
             val excludeSet = mutableSetOf<String>()
 

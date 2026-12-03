@@ -19,8 +19,8 @@ import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
 import java.net.HttpURLConnection
-import java.net.URL
 import java.sql.Connection
 import java.util.Base64
 import java.util.zip.ZipInputStream
@@ -272,7 +272,7 @@ object KycDocumentVerifier {
         }.toString()
 
         return try {
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            val conn = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 connectTimeout = 15000
