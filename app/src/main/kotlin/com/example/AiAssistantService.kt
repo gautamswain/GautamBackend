@@ -25,8 +25,8 @@ object AiAssistantService {
     }
 
     suspend fun processUserQuestion(question: String): AskResponse = withContext(Dispatchers.IO) {
-        val apiKey = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
-        val mcpApiKey = System.getenv("MCP_API_KEY")?.trim().orEmpty().ifBlank { "GautamKitor_Secure_MCP_2026" }
+        val apiKey = System.getenv("GEMINI_API_KEY")?.trim()?.trim('"')?.trim('\'').orEmpty()
+        val mcpApiKey = System.getenv("MCP_API_KEY")?.trim()?.trim('"').orEmpty().ifBlank { "GautamKitor_Secure_MCP_2026" }
         val port = System.getenv("PORT")?.trim() ?: "8080"
         val mcpBaseUrl = "http://localhost:$port/mcp"
 
@@ -38,11 +38,9 @@ object AiAssistantService {
             val geminiModel = "gemini-2.5-flash"
             val geminiUrl = "https://generativelanguage.googleapis.com/v1beta/models/$geminiModel:generateContent?key=$apiKey"
 
-            // Define Gemini Function Declarations for the 5 MCP tools
             val toolsJson = buildJsonArray {
                 addJsonObject {
                     putJsonArray("functionDeclarations") {
-                        // 1. get_database_schema
                         addJsonObject {
                             put("name", "get_database_schema")
                             put("description", "Returns all database table names and columns from sqlite_master.")
@@ -51,7 +49,6 @@ object AiAssistantService {
                                 putJsonObject("properties") {}
                             }
                         }
-                        // 2. run_select_query
                         addJsonObject {
                             put("name", "run_select_query")
                             put("description", "Runs a read-only SELECT query against the Turso SQLite database.")
@@ -66,7 +63,6 @@ object AiAssistantService {
                                 putJsonArray("required") { add("sql") }
                             }
                         }
-                        // 3. read_google_sheet
                         addJsonObject {
                             put("name", "read_google_sheet")
                             put("description", "Reads rows from a Google Sheet given spreadsheetId and range.")
@@ -79,7 +75,6 @@ object AiAssistantService {
                                 putJsonArray("required") { add("spreadsheetId"); add("range") }
                             }
                         }
-                        // 4. append_google_sheet
                         addJsonObject {
                             put("name", "append_google_sheet")
                             put("description", "Appends row values to a Google Sheet given spreadsheetId, range, and values.")
@@ -96,7 +91,6 @@ object AiAssistantService {
                                 putJsonArray("required") { add("spreadsheetId"); add("range"); add("values") }
                             }
                         }
-                        // 5. search_hr_emails
                         addJsonObject {
                             put("name", "search_hr_emails")
                             put("description", "Searches HR emails in Gmail using a query (e.g. from:hr@adhikarindia.org).")
@@ -146,7 +140,8 @@ object AiAssistantService {
 
                 conn.outputStream.use { it.write(requestBody.toByteArray(Charsets.UTF_8)) }
                 if (conn.responseCode != 200) {
-                    return@withContext AskResponse(answer = "Gemini API error HTTP ${conn.responseCode}")
+                    val errDetail = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "No error body"
+                    return@withContext AskResponse(answer = "Gemini API error HTTP ${conn.responseCode}: $errDetail")
                 }
 
                 val responseText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -162,7 +157,6 @@ object AiAssistantService {
                     val args = fc?.get("args")?.jsonObject ?: buildJsonObject {}
                     lastExecutedTool = toolName
 
-                    // 1. Add model response part with functionCall
                     contentsList.add(
                         buildJsonObject {
                             put("role", "model")
@@ -170,7 +164,6 @@ object AiAssistantService {
                         }
                     )
 
-                    // Execute local MCP tool call via HTTP against http://localhost:8080/mcp/<toolName>
                     val toolUrl = URI("$mcpBaseUrl/$toolName").toURL()
                     val toolConn = (toolUrl.openConnection() as HttpURLConnection).apply {
                         requestMethod = if (toolName == "get_database_schema") "GET" else "POST"
@@ -190,7 +183,18 @@ object AiAssistantService {
                             ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
                     } catch (_: Exception) { "{}" }
 
-                    // 2. Add function execution response
+                    val parsedElement = try {
+                        jsonParser.parseToJsonElement(toolRespText)
+                    } catch (_: Exception) {
+                        JsonPrimitive(toolRespText)
+                    }
+
+                    val responseObj = if (parsedElement is JsonObject) {
+                        parsedElement
+                    } else {
+                        buildJsonObject { put("result", parsedElement) }
+                    }
+
                     contentsList.add(
                         buildJsonObject {
                             put("role", "function")
@@ -198,7 +202,7 @@ object AiAssistantService {
                                 addJsonObject {
                                     putJsonObject("functionResponse") {
                                         put("name", toolName)
-                                        put("response", jsonParser.parseToJsonElement(toolRespText))
+                                        put("response", responseObj)
                                     }
                                 }
                             }
