@@ -186,7 +186,7 @@ fun Application.module() {
                         return@post
                     }
 
-                    val rows = mutableListOf<Map<String, String>>()
+                    val rows = mutableListOf>()
                     conn.use { c ->
                         c.prepareStatement(sql).use { ps ->
                             params.forEachIndexed { idx, p -> ps.setString(idx + 1, p) }
@@ -209,52 +209,6 @@ fun Application.module() {
                     call.respond(HttpStatusCode.InternalServerError, mapOf("error" to (e.message ?: "Query execution failed")))
                 }
             }
-
-
-// Google Sheets Routes (Restored from pre-a6ad6ee)
-        get("/api/combined-data") {
-            val rawData = GoogleSheetsBackendService.readCell("Sheet1!A15")
-            val fallback = "~1#1#4#No Data Found#(24-10-2026-Saturday) -> Today^0~1~2~3~4~5~6~7~8~9~10^ଆଜିର ବିବରଣୀ ଉପଲବ୍ଧ ନାହିଁ।^$DEFAULT_COLOR_PALETTE"
-            call.respondText(if (!rawData.isNullOrBlank()) rawData else fallback)
-        }
-
-        get("/api/reminders") {
-            val rawData = GoogleSheetsBackendService.readCell("Sheet1!A2") ?: "1#1#3#Maha Ashtami#(19-10-2026-Monday) -> Today~"
-            call.respond(parseRemindersFromRawString(rawData))
-        }
-
-        get("/api/moon-phase") {
-            val rawData = GoogleSheetsBackendService.readCell("Sheet1!A3") ?: "0~1~2~3~4~5~6~7~8~9~10~11~12~13~14~15~15~15~15~15"
-            call.respond(MoonPhaseResponse(rawMnData = rawData))
-        }
-
-        get("/api/today-description") {
-            val date = LocalDate.now().toString()
-            val sheetDesc = GoogleSheetsBackendService.readCell("Sheet1!A4")
-            val desc = if (!sheetDesc.isNullOrBlank()) sheetDesc else GeminiService.generateText("Today's date is $date. Briefly describe today's significance according to the Odia calendar in 2 simple sentences in Odia.")
-            call.respond(DayDescriptionResponse(date = date, description = desc))
-        }
-
-        post("/api/add-event") {
-            var date = ""; var event = ""; var type = 2
-            call.receiveMultipart().forEachPart { part ->
-                if (part is PartData.FormItem) {
-                    when (part.name) {
-                        "date" -> date = part.value
-                        "event" -> event = part.value
-                        "type" -> type = part.value.toIntOrNull() ?: 2
-                    }
-                }
-                part.dispose()
-            }
-            val status = if (GoogleSheetsBackendService.appendEventToSheet(type, date, event)) {
-                HttpStatusCode.OK to "success"
-            } else {
-                HttpStatusCode.InternalServerError to "error"
-            }
-            call.respond(status.first, mapOf("status" to status.second))
-        }
-
 
             // 3. read_google_sheet tool
             post("/read_google_sheet") {
@@ -319,6 +273,50 @@ fun Application.module() {
             post {
                 call.respond(HttpStatusCode.OK, mapOf("tool" to "ping_test", "status" to "GautamKitor MCP Server Active"))
             }
+        } // <-- End of route("/mcp")
+
+        // Google Sheets Routes (Restored from pre-a6ad6ee)
+        get("/api/combined-data") {
+            val rawData = GoogleSheetsBackendService.readCell("Sheet1!A15")
+            val fallback = "~1#1#4#No Data Found#(24-10-2026-Saturday) -> Today^0~1~2~3~4~5~6~7~8~9~10^ଆଜିର ବିବରଣୀ ଉପଲବ୍ଧ ନାହିଁ।^$DEFAULT_COLOR_PALETTE"
+            call.respondText(if (!rawData.isNullOrBlank()) rawData else fallback)
+        }
+
+        get("/api/reminders") {
+            val rawData = GoogleSheetsBackendService.readCell("Sheet1!A2") ?: "1#1#3#Maha Ashtami#(19-10-2026-Monday) -> Today~"
+            call.respond(parseRemindersFromRawString(rawData))
+        }
+
+        get("/api/moon-phase") {
+            val rawData = GoogleSheetsBackendService.readCell("Sheet1!A3") ?: "0~1~2~3~4~5~6~7~8~9~10~11~12~13~14~15~15~15~15~15"
+            call.respond(MoonPhaseResponse(rawMnData = rawData))
+        }
+
+        get("/api/today-description") {
+            val date = LocalDate.now().toString()
+            val sheetDesc = GoogleSheetsBackendService.readCell("Sheet1!A4")
+            val desc = if (!sheetDesc.isNullOrBlank()) sheetDesc else GeminiService.generateText("Today's date is $date. Briefly describe today's significance according to the Odia calendar in 2 simple sentences in Odia.")
+            call.respond(DayDescriptionResponse(date = date, description = desc))
+        }
+
+        post("/api/add-event") {
+            var date = ""; var event = ""; var type = 2
+            call.receiveMultipart().forEachPart { part ->
+                if (part is PartData.FormItem) {
+                    when (part.name) {
+                        "date" -> date = part.value
+                        "event" -> event = part.value
+                        "type" -> type = part.value.toIntOrNull() ?: 2
+                    }
+                }
+                part.dispose()
+            }
+            val status = if (GoogleSheetsBackendService.appendEventToSheet(type, date, event)) {
+                HttpStatusCode.OK to "success"
+            } else {
+                HttpStatusCode.InternalServerError to "error"
+            }
+            call.respond(status.first, mapOf("status" to status.second))
         }
 
         // AI Assistant Ask Endpoint
@@ -402,5 +400,3 @@ fun Application.module() {
         }
     }
 }
-
-
