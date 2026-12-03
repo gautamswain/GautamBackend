@@ -198,4 +198,23 @@ object GoogleDriveReportService {
             throw e
         }
     }
+    suspend fun getGoogleAccessToken(): String = withContext(Dispatchers.IO) {
+        val clientId = System.getenv("GOOGLE_CLIENT_ID")
+            ?: throw IllegalStateException("GOOGLE_CLIENT_ID environment variable not set")
+        val clientSecret = System.getenv("GOOGLE_CLIENT_SECRET")
+            ?: throw IllegalStateException("GOOGLE_CLIENT_SECRET environment variable not set")
+        val refreshToken = System.getenv("GOOGLE_REFRESH_TOKEN")
+            ?: throw IllegalStateException("GOOGLE_REFRESH_TOKEN environment variable not set")
+
+        val credentials = UserCredentials.newBuilder()
+            .setClientId(clientId)
+            .setClientSecret(clientSecret)
+            .setRefreshToken(refreshToken)
+            .build()
+
+        credentials.refreshIfExpired()
+        credentials.accessToken?.tokenValue
+            ?: throw IllegalStateException("Failed to obtain Google OAuth access token")
+    }
+
 }

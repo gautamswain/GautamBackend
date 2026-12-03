@@ -900,6 +900,113 @@ object BulkLetterService {
 
 fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
 
+    suspend fun generateGoogleDocPdfsForRow(
+        conn: Connection,
+        row: BulkLetterRow,
+        index: Int,
+        todayDate: String,
+        accessToken: String
+    ): List<Pair<String, ByteArray>> {
+        val empData = BulkLetterService.fetchEmployeeFromMasterData(conn, row.code)
+            ?: error("Employee not found in MasterData: ${row.code}")
+        val letterConfig = BulkLetterService.fetchLetterConfigFromDb(conn, row.letter)
+            ?: error("Letter template not found for lettercode: ${row.letter}")
+        val docIds = GoogleDocLetterService.parseTemplateDocIds(letterConfig.templete)
+        if (docIds.isEmpty()) {
+            error("No valid Google Doc links found in templete column for lettercode: ${row.letter}")
+        }
+
+        val resolvedWef = row.wef?.takeIf { it.isNotBlank() }
+            ?: letterConfig.wef.takeIf { it.isNotBlank() }
+            ?: todayDate
+        val targetDesignation = row.promoTo?.takeIf { it.isNotBlank() } ?: empData.designation
+        val probationPeriod = BulkLetterService.fetchProbationDays(conn, targetDesignation)
+        val responsibleBranches = BulkLetterService.fetchResponsibleBranches(conn, row.code)
+        val effectiveLetterDate = todayDate
+        val passcode = try {
+            LetterCodeGenerator.generate(empData.code, effectiveLetterDate).combinedCode
+        } catch (_: Exception) {
+            ""
+        }
+
+        val safeCode = row.code.ifBlank { "Emp_${index + 1}" }
+            .replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val baseFileName = letterConfig.filenameformat.takeIf { it.isNotBlank() }
+            ?.let {
+                BulkLetterService.applyPlaceholders(
+                    it, empData, row, responsibleBranches, probationPeriod,
+                    resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
+                ).replace(Regex("(?i)\\.pdf$"), "")
+            } ?: "${safeCode}_Letter_${row.letter}"
+
+        val generatedRowPdfs = mutableListOf<Pair<String, ByteArray>>()
+        val uploadedDriveLinks = mutableListOf<String>()
+        for ((docIdx, docId) in docIds.withIndex()) {
+            val partSuffix = if (docIds.size > 1) "_Part${docIdx + 1}" else ""
+            val pdfFileName = "$baseFileName$partSuffix.pdf"
+            val tempDocTitle = "TMP_${safeCode}_${row.letter}_${System.currentTimeMillis()}_${docIdx + 1}"
+            val pdfBytes = GoogleDocLetterService.generatePdfFromGoogleDocTemplate(
+                templateDocId = docId,
+                tempTitle = tempDocTitle,
+                emp = empData,
+                row = row,
+                responsibleBranches = responsibleBranches,
+                probationPeriod = probationPeriod,
+                resolvedWef = resolvedWef,
+                effectiveLetterDate = effectiveLetterDate,
+                passcode = passcode,
+                accessToken = accessToken
+            )
+            val driveResult = GoogleDriveReportService.uploadStaffFile(
+                empCode = row.code,
+                fileName = pdfFileName,
+                mimeType = "application/pdf",
+                bytes = pdfBytes
+            )
+            val driveFileId = driveResult["id"].orEmpty()
+            check(driveFileId.isNotBlank()) { "Drive upload returned no file ID for $pdfFileName" }
+            uploadedDriveLinks.add("https://drive.google.com/file/d/$driveFileId/view")
+            generatedRowPdfs.add(pdfFileName to pdfBytes)
+        }
+
+        val resolvedSubject = BulkLetterService.applyPlaceholders(
+            letterConfig.subject, empData, row, responsibleBranches, probationPeriod,
+            resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
+        )
+        val resolvedBody = BulkLetterService.applyPlaceholders(
+            letterConfig.body, empData, row, responsibleBranches, probationPeriod,
+            resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
+        )
+        val resolvedToMail = BulkLetterService.resolveEmailField(conn, letterConfig.tomail, empData)
+        val resolvedCcMail = BulkLetterService.resolveEmailField(conn, letterConfig.ccmail, empData)
+        BulkLetterService.insertLetterEmailRecord(
+            conn = conn,
+            code = row.code,
+            letterCode = letterConfig.lettercode.ifBlank { row.letter },
+            toMail = resolvedToMail,
+            ccMail = resolvedCcMail,
+            subject = resolvedSubject,
+            body = resolvedBody,
+            attachmentLink = uploadedDriveLinks.joinToString(" ~ "),
+            wef = resolvedWef
+        )
+
+        if (letterConfig.recupdate.isNotBlank()) {
+            val resolvedRecUpdate = BulkLetterService.applyPlaceholders(
+                letterConfig.recupdate, empData, row, responsibleBranches, probationPeriod,
+                resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
+            )
+            BulkLetterService.appendStaffHistoryComment(
+                conn = conn,
+                empCode = row.code,
+                resolvedRecUpdate = resolvedRecUpdate,
+                todayDate = effectiveLetterDate
+            )
+        }
+
+        return generatedRowPdfs
+    }
+
     // GET /api/turso/generateletter/preview
     get("/api/turso/generateletter/preview") {
         val code = call.request.queryParameters["code"] ?: ""
@@ -1040,7 +1147,7 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
                 return@post
             }
 
-            val cleanHtml = req.templete.replace(Regex("\\s*\\n\\s*"), "").trim()
+            val cleanHtml = req.templete.replace(Regex("\\s*\\n\\s*"), " ").trim()
             val excelWef = DateUtils.toExcelSerial(req.wef)
 
             dbConnectionProvider().use { conn ->
@@ -1299,10 +1406,28 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
 
             val todayDate = LocalDate.now(ZoneId.of("Asia/Kolkata"))
                 .format(DateTimeFormatter.ofPattern("dd-MM-yyyy"))
+            var googleAccessToken: String? = null
 
             dbConnectionProvider().use { conn ->
                 for ((index, row) in expandedRows.withIndex()) {
                     try {
+                        if ((row.letter.trim().toIntOrNull() ?: 0) > 49) {
+                            val accessToken = googleAccessToken
+                                ?: GoogleDriveReportService.getGoogleAccessToken().also {
+                                    googleAccessToken = it
+                                }
+                            generatedPdfs.addAll(
+                                generateGoogleDocPdfsForRow(
+                                    conn = conn,
+                                    row = row,
+                                    index = index,
+                                    todayDate = todayDate,
+                                    accessToken = accessToken
+                                )
+                            )
+                            continue
+                        }
+
                         val empData = BulkLetterService.fetchEmployeeFromMasterData(conn, row.code)
                             ?: MasterEmployeeData(
                                 name = BulkLetterService.formatNameWithSalutation(row.code, "Male"),
@@ -1471,6 +1596,118 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
                     ContentDisposition.Attachment.withParameter(
                         ContentDisposition.Parameters.FileName,
                         "Adhikar_Bulk_Letters.zip"
+                    ).toString()
+                )
+                call.respondBytes(zipOut.toByteArray(), ContentType.Application.Zip)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            call.respond(
+                HttpStatusCode.InternalServerError,
+                GenerateLetterErrorResponse(
+                    error = e.localizedMessage ?: e.message ?: "Unknown error",
+                    skipped = skippedErrors,
+                    exception = e.javaClass.simpleName
+                )
+            )
+        }
+    }
+    // POST /api/turso/generatedocletter (For lettercode > 49 using Google Docs links separated by ~)
+    post("/api/turso/generatedocletter") {
+        val skippedErrors = mutableListOf<SkippedLetterError>()
+        val generatedPdfs = mutableListOf<Pair<String, ByteArray>>()
+
+        try {
+            val text = call.receiveText()
+            val rows = try {
+                lenientJson.decodeFromString<List<BulkLetterRow>>(text)
+            } catch (_: Exception) {
+                try {
+                    lenientJson.decodeFromString<GenerateLetterRequest>(text).rows
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+            if (rows.isEmpty()) {
+                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "No rows provided"))
+                return@post
+            }
+
+            val todayDate = LocalDate.now(ZoneId.of("Asia/Kolkata"))
+                .format(DateTimeFormatter.ofPattern("dd-MM-yyyy"))
+            var googleAccessToken: String? = null
+
+            dbConnectionProvider().use { conn ->
+                for ((index, row) in rows.withIndex()) {
+                    try {
+                        if ((row.letter.trim().toIntOrNull() ?: 0) <= 49) {
+                            skippedErrors.add(
+                                SkippedLetterError(
+                                    code = row.code,
+                                    letter = row.letter,
+                                    reason = "Letter code must be above 49 for Google Doc template mode"
+                                )
+                            )
+                            continue
+                        }
+
+                        val accessToken = googleAccessToken
+                            ?: GoogleDriveReportService.getGoogleAccessToken().also {
+                                googleAccessToken = it
+                            }
+                        generatedPdfs.addAll(
+                            generateGoogleDocPdfsForRow(
+                                conn = conn,
+                                row = row,
+                                index = index,
+                                todayDate = todayDate,
+                                accessToken = accessToken
+                            )
+                        )
+                    } catch (rowEx: Exception) {
+                        skippedErrors.add(
+                            SkippedLetterError(
+                                code = row.code,
+                                letter = row.letter,
+                                reason = rowEx.message ?: "Processing error"
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (generatedPdfs.isEmpty()) {
+                call.respond(
+                    HttpStatusCode.NotFound,
+                    GenerateLetterErrorResponse(error = "No valid Doc letters generated", skipped = skippedErrors)
+                )
+                return@post
+            }
+            if (skippedErrors.isNotEmpty()) {
+                call.response.header("X-Skipped-Rows", lenientJson.encodeToString(skippedErrors))
+            }
+
+            if (generatedPdfs.size == 1) {
+                val (fileName, bytes) = generatedPdfs.first()
+                call.response.header(
+                    HttpHeaders.ContentDisposition,
+                    ContentDisposition.Attachment.withParameter(ContentDisposition.Parameters.FileName, fileName).toString()
+                )
+                call.respondBytes(bytes, ContentType.Application.Pdf)
+            } else {
+                val zipOut = ByteArrayOutputStream()
+                ZipOutputStream(zipOut).use { zip ->
+                    for ((fileName, bytes) in generatedPdfs) {
+                        zip.putNextEntry(ZipEntry(fileName))
+                        zip.write(bytes)
+                        zip.closeEntry()
+                    }
+                }
+                call.response.header(
+                    HttpHeaders.ContentDisposition,
+                    ContentDisposition.Attachment.withParameter(
+                        ContentDisposition.Parameters.FileName,
+                        "Adhikar_Doc_Letters.zip"
                     ).toString()
                 )
                 call.respondBytes(zipOut.toByteArray(), ContentType.Application.Zip)
