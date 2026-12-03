@@ -35,7 +35,7 @@ object AiAssistantService {
         }
 
         try {
-            val geminiModel = "gemini-2.5-flash"
+            val geminiModel = "gemini-flash-latest"
             val geminiUrl = "https://generativelanguage.googleapis.com/v1beta/models/$geminiModel:generateContent?key=$apiKey"
 
             val toolsJson = buildJsonArray {
