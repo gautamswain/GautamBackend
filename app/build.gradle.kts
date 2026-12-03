@@ -24,20 +24,20 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
 
 dependencies {
     // Ktor Core & Netty Engine
-    implementation("io.ktor:ktor-server-core-jvm:2.3.10")
-    implementation("io.ktor:ktor-server-netty-jvm:2.3.10")
+    implementation("io.ktor:ktor-server-core-jvm:2.3.12")
+    implementation("io.ktor:ktor-server-netty-jvm:2.3.12")
 
     // Content Negotiation & JSON Serialization
-    implementation("io.ktor:ktor-server-content-negotiation-jvm:2.3.10")
-    implementation("io.ktor:ktor-serialization-kotlinx-json-jvm:2.3.10")
-    implementation("io.ktor:ktor-server-cors-jvm:2.3.10")
-    implementation("io.ktor:ktor-server-compression-jvm:2.3.10")
-    implementation("io.ktor:ktor-server-sse:2.3.10")
-    implementation("io.modelcontextprotocol:kotlin-sdk-server:0.16.0")
-    implementation("io.modelcontextprotocol:kotlin-sdk-client:0.16.0")
+    implementation("io.ktor:ktor-server-content-negotiation-jvm:2.3.12")
+    implementation("io.ktor:ktor-serialization-kotlinx-json-jvm:2.3.12")
+    implementation("io.ktor:ktor-server-cors-jvm:2.3.12")
+    implementation("io.ktor:ktor-server-compression-jvm:2.3.12")
+    //implementation("io.ktor:ktor-server-sse:2.3.12")
+    //implementation("io.modelcontextprotocol:kotlin-sdk-server:0.16.0")
+    //implementation("io.modelcontextprotocol:kotlin-sdk-client:0.16.0")
 
     // Logging Plugins
-    implementation("io.ktor:ktor-server-call-logging-jvm:2.3.10")
+    implementation("io.ktor:ktor-server-call-logging-jvm:2.3.12")
     implementation("ch.qos.logback:logback-classic:1.4.14")
 
     // Google Sheets & Gmail API & OAuth Credentials
@@ -46,10 +46,10 @@ dependencies {
 
     // Official Google GenAI SDK
     implementation("com.google.genai:google-genai:1.0.0")
-    implementation("io.ktor:ktor-client-core:2.3.10")
-    implementation("io.ktor:ktor-client-cio:2.3.10")
-    implementation("io.ktor:ktor-client-content-negotiation:2.3.10")
-    implementation("io.ktor:ktor-serialization-kotlinx-json:2.3.10")
+    implementation("io.ktor:ktor-client-core:2.3.12")
+    implementation("io.ktor:ktor-client-cio:2.3.12")
+    implementation("io.ktor:ktor-client-content-negotiation:2.3.12")
+    implementation("io.ktor:ktor-serialization-kotlinx-json:2.3.12")
 
     // 🚀 Public Turso/LibSQL JDBC Driver from Maven Central (No 401 Auth Error)
     implementation("com.dbeaver.jdbc:com.dbeaver.jdbc.driver.libsql:1.0.4")
@@ -60,7 +60,7 @@ dependencies {
     implementation("org.jetbrains.exposed:exposed-jdbc:0.50.0")
 
     // Testing
-    testImplementation("io.ktor:ktor-server-tests-jvm:2.3.10")
+    testImplementation("io.ktor:ktor-server-tests-jvm:2.3.12")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:1.9.23")
 
     // Google Drive & Auth Dependencies
