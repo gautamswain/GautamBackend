@@ -351,10 +351,19 @@ object GoogleDocLetterService {
             .substringBefore(".")
             .toLongOrNull()
 
-        val salaryDigits = if (amountLong != null && amountLong > 0) BulkLetterService.formatIndianNumber(amountLong) else emp.salary
-        val salaryWords = if (amountLong != null && amountLong > 0) BulkLetterService.convertToIndianRupeesWords(amountLong) else ""
+        val fullSalaryText = if (amountLong != null && amountLong > 0) {
+            val wordsText = BulkLetterService.convertToIndianRupeesWords(amountLong)
+            "Rs. $amountLong/- ($wordsText)"
+        } else {
+            emp.salary
+        }
 
         return linkedMapOf(
+            "Rs.{11}/-" to fullSalaryText,
+            "Rs. {11}/-" to fullSalaryText,
+            "Rs.{11}" to fullSalaryText,
+            "Rs. {11}" to fullSalaryText,
+            "{11}" to fullSalaryText,
             "{1}" to emp.name,
             "{2}" to emp.code,
             "{3}" to emp.department,
@@ -365,8 +374,6 @@ object GoogleDocLetterService {
             "{8}" to emp.doj,
             "{9}" to effectiveDolOrWef,
             "{10}" to (row.wef?.takeIf { it.isNotBlank() } ?: resolvedWef),
-            "{11}" to salaryDigits,
-            "{12}" to salaryWords,
             "{13}" to probationPeriod,
             "{14}" to emp.fatherName,
             "{15}" to effectiveAddress,

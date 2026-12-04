@@ -512,16 +512,7 @@ object BulkLetterService {
         val dojVal = emp.doj.ifBlank { "DOJ Missing" }
         val dolVal = effectiveDolOrWef.ifBlank { "DOL/WEF Missing" }
 
-        val cleanSalary = emp.salary.trim()
-        val amountLong = cleanSalary
-            .replace("Rs.", "", ignoreCase = true)
-            .replace("rs", "", ignoreCase = true)
-            .replace("/-", "")
-            .replace(",", "")
-            .replace(" ", "")
-            .substringBefore(".")
-            .toLongOrNull()
-
+        
         val cleanSalary = emp.salary.trim()
         val amountLong = cleanSalary
             .replace("Rs.", "", ignoreCase = true)
