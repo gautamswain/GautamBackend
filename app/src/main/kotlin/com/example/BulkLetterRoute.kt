@@ -891,6 +891,14 @@ object BulkLetterService {
     }
 }
 
+private data class DocPartSpec(
+    val subLetterCode: String,
+    val docId: String,
+    val filenameFormat: String
+)
+
+
+
 fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
 
     suspend fun generateGoogleDocPdfsForRow(
@@ -902,15 +910,55 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
     ): List<Pair<String, ByteArray>> {
         val empData = BulkLetterService.fetchEmployeeFromMasterData(conn, row.code)
             ?: error("Employee not found in MasterData: ${row.code}")
-        val letterConfig = BulkLetterService.fetchLetterConfigFromDb(conn, row.letter)
+        val parentConfig = BulkLetterService.fetchLetterConfigFromDb(conn, row.letter)
             ?: error("Letter template not found for lettercode: ${row.letter}")
-        val docIds = GoogleDocLetterService.parseTemplateDocIds(letterConfig.templete)
-        if (docIds.isEmpty()) {
-            error("No valid Google Doc links found in templete column for lettercode: ${row.letter}")
+
+        val rawParts = parentConfig.templete.split("~")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+        if (rawParts.isEmpty()) {
+            error("No valid template references found in templete column for lettercode: ${row.letter}")
+        }
+
+        // If templete has ~-separated numbers (e.g. "51~52"), fetch only templete & filenameformat from each referenced row
+        val isLetterCodeList = rawParts.all { it.all(Char::isDigit) }
+        val docSpecs = mutableListOf<DocPartSpec>()
+
+        if (isLetterCodeList) {
+            for (subCode in rawParts) {
+                val subConfig = BulkLetterService.fetchLetterConfigFromDb(conn, subCode)
+                    ?: error("Referenced sub-letter template not found for lettercode: $subCode (from ${row.letter})")
+                val subDocIds = GoogleDocLetterService.parseTemplateDocIds(subConfig.templete)
+                if (subDocIds.isEmpty()) {
+                    error("No valid Google Doc link/ID in templete for referenced lettercode: $subCode")
+                }
+                val effectiveFormat = subConfig.filenameformat.ifBlank { parentConfig.filenameformat }
+                for (docId in subDocIds) {
+                    docSpecs.add(
+                        DocPartSpec(
+                            subLetterCode = subCode,
+                            docId = docId,
+                            filenameFormat = effectiveFormat
+                        )
+                    )
+                }
+            }
+        } else {
+            val docIds = GoogleDocLetterService.parseTemplateDocIds(parentConfig.templete)
+            for (docId in docIds) {
+                docSpecs.add(
+                    DocPartSpec(
+                        subLetterCode = row.letter,
+                        docId = docId,
+                        filenameFormat = parentConfig.filenameformat
+                    )
+                )
+            }
         }
 
         val resolvedWef = row.wef?.takeIf { it.isNotBlank() }
-            ?: letterConfig.wef.takeIf { it.isNotBlank() }
+            ?: parentConfig.wef.takeIf { it.isNotBlank() }
             ?: todayDate
         val targetDesignation = row.promoTo?.takeIf { it.isNotBlank() } ?: empData.designation
         val probationPeriod = BulkLetterService.fetchProbationDays(conn, targetDesignation)
@@ -924,25 +972,34 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
 
         val safeCode = row.code.ifBlank { "Emp_${index + 1}" }
             .replace(Regex("[^A-Za-z0-9_-]"), "_")
-        val baseFileName = letterConfig.filenameformat.takeIf { it.isNotBlank() }
-            ?.let {
-                BulkLetterService.applyPlaceholders(
-                    it, empData, row, responsibleBranches, probationPeriod,
-                    resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
-                ).replace(Regex("(?i)\\.pdf$"), "")
-            } ?: "${safeCode}_Letter_${row.letter}"
 
         val generatedRowPdfs = mutableListOf<Pair<String, ByteArray>>()
         val uploadedDriveLinks = mutableListOf<String>()
-        for ((docIdx, docId) in docIds.withIndex()) {
-            val partSuffix = if (docIds.size > 1) "_Part${docIdx + 1}" else ""
-            val pdfFileName = "$baseFileName$partSuffix.pdf"
-            val tempDocTitle = "TMP_${safeCode}_${row.letter}_${System.currentTimeMillis()}_${docIdx + 1}"
+
+        for ((docIdx, spec) in docSpecs.withIndex()) {
+            val subRow = row.copy(letter = spec.subLetterCode)
+            val resolvedName = spec.filenameFormat.takeIf { it.isNotBlank() }
+                ?.let {
+                    BulkLetterService.applyPlaceholders(
+                        it, empData, subRow, responsibleBranches, probationPeriod,
+                        resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
+                    ).replace(Regex("(?i)\\.pdf$"), "")
+                }
+
+            val pdfFileName = if (!resolvedName.isNullOrBlank()) {
+                val duplicateNameExists = generatedRowPdfs.any { it.first.equals("$resolvedName.pdf", ignoreCase = true) }
+                if (duplicateNameExists) "${resolvedName}_${docIdx + 1}.pdf" else "$resolvedName.pdf"
+            } else {
+                val partSuffix = if (docSpecs.size > 1) "_Part${docIdx + 1}" else ""
+                "${safeCode}_Letter_${spec.subLetterCode}$partSuffix.pdf"
+            }
+
+            val tempDocTitle = "TMP_${safeCode}_${spec.subLetterCode}_${System.currentTimeMillis()}_${docIdx + 1}"
             val pdfBytes = GoogleDocLetterService.generatePdfFromGoogleDocTemplate(
-                templateDocId = docId,
+                templateDocId = spec.docId,
                 tempTitle = tempDocTitle,
                 emp = empData,
-                row = row,
+                row = subRow,
                 responsibleBranches = responsibleBranches,
                 probationPeriod = probationPeriod,
                 resolvedWef = resolvedWef,
@@ -962,20 +1019,22 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
             generatedRowPdfs.add(pdfFileName to pdfBytes)
         }
 
+        // All email & history fields strictly come from the originally requested parent row (row.letter)
         val resolvedSubject = BulkLetterService.applyPlaceholders(
-            letterConfig.subject, empData, row, responsibleBranches, probationPeriod,
+            parentConfig.subject, empData, row, responsibleBranches, probationPeriod,
             resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
         )
         val resolvedBody = BulkLetterService.applyPlaceholders(
-            letterConfig.body, empData, row, responsibleBranches, probationPeriod,
+            parentConfig.body, empData, row, responsibleBranches, probationPeriod,
             resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
         )
-        val resolvedToMail = BulkLetterService.resolveEmailField(conn, letterConfig.tomail, empData)
-        val resolvedCcMail = BulkLetterService.resolveEmailField(conn, letterConfig.ccmail, empData)
+        val resolvedToMail = BulkLetterService.resolveEmailField(conn, parentConfig.tomail, empData)
+        val resolvedCcMail = BulkLetterService.resolveEmailField(conn, parentConfig.ccmail, empData)
+
         BulkLetterService.insertLetterEmailRecord(
             conn = conn,
             code = row.code,
-            letterCode = letterConfig.lettercode.ifBlank { row.letter },
+            letterCode = parentConfig.lettercode.ifBlank { row.letter },
             toMail = resolvedToMail,
             ccMail = resolvedCcMail,
             subject = resolvedSubject,
@@ -984,9 +1043,9 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
             wef = resolvedWef
         )
 
-        if (letterConfig.recupdate.isNotBlank()) {
+        if (parentConfig.recupdate.isNotBlank()) {
             val resolvedRecUpdate = BulkLetterService.applyPlaceholders(
-                letterConfig.recupdate, empData, row, responsibleBranches, probationPeriod,
+                parentConfig.recupdate, empData, row, responsibleBranches, probationPeriod,
                 resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
             )
             BulkLetterService.appendStaffHistoryComment(
@@ -1139,7 +1198,7 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
                 )
                 return@post
             }
-
+		
             val cleanHtml = req.templete.replace(Regex("\\s*\\n\\s*"), " ").trim()
             val excelWef = DateUtils.toExcelSerial(req.wef)
 
