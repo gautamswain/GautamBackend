@@ -53,6 +53,7 @@ data class MatchedDatabaseRecord(
     val empId: String,
     val employeeName: String,
     val fathersName: String,
+    val dob: String = "",
     val branchName: String,
     val matchedFields: List<String>
 )
@@ -290,14 +291,26 @@ fun Route.employeeVerificationRoute() {
                         params.add(contactNo2.trim())
                         params.add(contactNo2.trim())
                     }
-                    if (fathersName.isNotBlank()) {
-                        conditions.add("LOWER(TRIM(fathers_name_4)) = ?")
-                        params.add(fathersName.trim().lowercase())
+
+                    // Name sahita Father's Name OR DOB match hele hi check kariba (eka Father's Name/DOB ku exclude kariba)
+                    val cleanNameLower = empName.trim().lowercase()
+                    val cleanFatherLower = fathersName.trim().lowercase()
+                    if (cleanNameLower.isNotBlank()) {
+                        if (cleanFatherLower.isNotBlank()) {
+                            conditions.add("(LOWER(TRIM(employee_name_3)) = ? AND LOWER(TRIM(fathers_name_4)) = ?)")
+                            params.add(cleanNameLower)
+                            params.add(cleanFatherLower)
+                        }
+                        if (cleanDob.isNotBlank()) {
+                            conditions.add("(LOWER(TRIM(employee_name_3)) = ? AND TRIM(dob_6) = ?)")
+                            params.add(cleanNameLower)
+                            params.add(cleanDob)
+                        }
                     }
 
                     if (conditions.isNotEmpty()) {
                         val query = """
-                            SELECT Code_2, employee_name_3, fathers_name_4, branch_name_9, pan_card_no_17, aadhar_card_no_16, bank_account_number_20, personal_contact_number_14, contact_no_2_15 
+                            SELECT Code_2, employee_name_3, fathers_name_4, dob_6, branch_name_9, pan_card_no_17, aadhar_card_no_16, bank_account_number_20, personal_contact_number_14, contact_no_2_15 
                             FROM MasterData 
                             WHERE ${conditions.joinToString(" OR ")} 
                             LIMIT 50
@@ -313,6 +326,7 @@ fun Route.employeeVerificationRoute() {
                             val dbEmpId = rs.getString("Code_2") ?: ""
                             val dbEmpName = rs.getString("employee_name_3") ?: ""
                             val dbFatherName = rs.getString("fathers_name_4") ?: ""
+                            val dbDob = DateUtils.toDisplayDate(rs.getString("dob_6") ?: "")
                             val dbBranch = rs.getString("branch_name_9") ?: ""
                             val dbPan = rs.getString("pan_card_no_17") ?: ""
                             val dbAadhar = rs.getString("aadhar_card_no_16") ?: ""
@@ -322,19 +336,27 @@ fun Route.employeeVerificationRoute() {
 
                             val matchedFields = mutableListOf<String>()
                             if (cleanPan.isNotBlank() && cleanPan.equals(dbPan.trim(), ignoreCase = true)) matchedFields.add("PAN Number")
-                            if (cleanAadhar.isNotBlank() && cleanAadhar == dbAadhar.replace(Regex("[^0-9]"), "")) matchedFields.add("Aadhaar Number")
+                            if (cleanAadhar.isNotBlank() && cleanAadhar == dbAadhar.replace(Regex("[^0-9]"), "")) matchedFields.add("ID Number")
                             if (cleanAccount.isNotBlank() && cleanAccount == dbAccount.trim()) matchedFields.add("Bank Account Number")
                             if (contactNo.isNotBlank() && (contactNo.trim() == dbPhone1.trim() || contactNo.trim() == dbPhone2.trim())) matchedFields.add("Phone Number 1")
                             if (contactNo2.isNotBlank() && (contactNo2.trim() == dbPhone1.trim() || contactNo2.trim() == dbPhone2.trim())) matchedFields.add("Phone Number 2")
-                            if (fathersName.isNotBlank() && fathersName.trim().equals(dbFatherName.trim(), ignoreCase = true)) matchedFields.add("Father's Name")
 
-                            if (matchedFields.isNotEmpty()) {
+                            val isNameMatched = cleanNameLower.isNotBlank() && cleanNameLower == dbEmpName.trim().lowercase()
+                            if (isNameMatched && cleanFatherLower.isNotBlank() && cleanFatherLower == dbFatherName.trim().lowercase()) {
+                                matchedFields.add("Name + Father's Name")
+                            }
+                            if (isNameMatched && cleanDob.isNotBlank() && (cleanDob == dbDob.trim() || cleanDob == (rs.getString("dob_6") ?: "").trim())) {
+                                matchedFields.add("Name + DOB")
+                            }
+
+                            if (matchedFields.isNotEmpty() && dbEmpId.isNotBlank()) {
                                 matchedRecords.add(
                                     MatchedDatabaseRecord(
-                                        empId = dbEmpId,
-                                        employeeName = dbEmpName,
-                                        fathersName = dbFatherName,
-                                        branchName = dbBranch,
+                                        empId = dbEmpId.trim().uppercase(),
+                                        employeeName = dbEmpName.trim(),
+                                        fathersName = dbFatherName.trim(),
+                                        dob = dbDob,
+                                        branchName = dbBranch.trim(),
                                         matchedFields = matchedFields
                                     )
                                 )
