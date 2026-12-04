@@ -411,17 +411,48 @@ fun Route.commentsQueueRoute() {
             val branchName = str("branch_name", "branchName", "branch_name_9")
 
             // 1. Generate new Code_2 (ADKRXXXX)
-            var nextNum = 1001
-            val maxCodeStmt = conn.createStatement()
-            val maxCodeRs = maxCodeStmt.executeQuery("SELECT MAX(CAST(SUBSTR(TRIM(Code_2), 5) AS INTEGER)) FROM MasterData WHERE UPPER(TRIM(Code_2)) LIKE 'ADKR%'")
-            if (maxCodeRs.next()) {
-                val m = maxCodeRs.getInt(1)
-                if (m >= 1001) nextNum = m + 1
+            // 1. Generate new Code_2 (ADKRXXXX) using Last 5th + 5 == Last 3rd + 3 verification rule
+            val recentCodeNums = mutableListOf<Int>()
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery(
+                    """
+                    SELECT CAST(SUBSTR(TRIM(Code_2), 5) AS INTEGER) AS code_num
+                    FROM MasterData
+                    WHERE UPPER(TRIM(Code_2)) LIKE 'ADKR%'
+                    ORDER BY CAST(SUBSTR(TRIM(Code_2), 5) AS INTEGER) DESC
+                    LIMIT 5
+                    """.trimIndent()
+                ).use { rs ->
+                    while (rs.next()) {
+                        val num = rs.getInt("code_num")
+                        if (num > 0) recentCodeNums.add(num)
+                    }
+                }
             }
-            maxCodeRs.close()
-            maxCodeStmt.close()
 
-            val generatedCode = String.format(Locale.ENGLISH, "ADKR%04d", nextNum)
+            if (recentCodeNums.size < 5) {
+                conn.close()
+                return@post call.respond(
+                    HttpStatusCode.Conflict,
+                    mapOf("error" to "Code sequence check failed: fewer than 5 ADKR records found in MasterData")
+                )
+            }
+
+            // recentCodeNums is ordered DESC: index 0 = last 1st, index 2 = last 3rd, index 4 = last 5th
+            val candidateFrom5th = recentCodeNums[4] + 5
+            val candidateFrom3rd = recentCodeNums[2] + 3
+
+            if (candidateFrom5th != candidateFrom3rd) {
+                conn.close()
+                return@post call.respond(
+                    HttpStatusCode.Conflict,
+                    mapOf(
+                        "error" to "Code sequence mismatch! Last 5th (${recentCodeNums[4]} + 5 = $candidateFrom5th) != Last 3rd (${recentCodeNums[2]} + 3 = $candidateFrom3rd). Check MasterData sequence before confirming."
+                    )
+                )
+            }
+
+            val generatedCode = String.format(Locale.ENGLISH, "ADKR%04d", candidateFrom5th)
 
             // Get max slno for comments
             var nextSlNo = 1

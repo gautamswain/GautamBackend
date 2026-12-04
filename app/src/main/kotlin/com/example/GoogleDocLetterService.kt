@@ -2,8 +2,8 @@ package com.example
 
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
-import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -76,9 +76,10 @@ object GoogleDocLetterService {
                 passcode = passcode
             )
 
+            // 1. Replace all standard placeholders (excluding {x} and {x1} so indices don't collide prematurely)
             val textRequests = buildJsonArray {
                 for ((placeholder, value) in replacements) {
-                    if (placeholder == "{x}" || placeholder == "{x1}") continue
+                    if (placeholder.equals("{x}", ignoreCase = true) || placeholder.equals("{x1}", ignoreCase = true)) continue
                     addJsonObject {
                         putJsonObject("replaceAllText") {
                             putJsonObject("containsText") {
@@ -106,17 +107,17 @@ object GoogleDocLetterService {
                 }
             }
 
-            // Insert QR code into Header top-right margin if passcode is non-blank
+            // 2. Replace {X1} / {x1} placeholder directly with the QR code image
             if (passcode.isNotBlank()) {
                 val qrBytes = generateQrCodePngBytes(passcode)
                 tempQrFileId = uploadPublicTempImage(qrBytes, accessToken)
                 if (tempQrFileId != null) {
                     val qrImageUrl = "https://www.googleapis.com/drive/v3/files/$tempQrFileId?alt=media"
-                    insertQrIntoDocumentHeader(copiedDocId, qrImageUrl, accessToken)
+                    replacePlaceholderWithQrImage(copiedDocId, "{x1}", qrImageUrl, accessToken)
                 }
             }
 
-            // Replace {x} passcode placeholder & remove {x1} if present
+            // 3. Replace {X} / {x} with passcode text, and clean any leftover {x1} if passcode was blank
             val passcodeRequest = buildJsonObject {
                 putJsonArray("requests") {
                     addJsonObject {
@@ -147,6 +148,7 @@ object GoogleDocLetterService {
                 .build()
             httpClient.send(passcodeReq, HttpResponse.BodyHandlers.ofString())
 
+            // 4. Export as PDF
             val exportReq = HttpRequest.newBuilder()
                 .uri(URI.create("https://www.googleapis.com/drive/v3/files/$copiedDocId/export?mimeType=application/pdf"))
                 .header("Authorization", "Bearer $accessToken")
@@ -242,7 +244,18 @@ object GoogleDocLetterService {
         return fileId
     }
 
-    private fun insertQrIntoDocumentHeader(docId: String, imageUrl: String, accessToken: String) {
+    private data class PlaceholderOccurrence(
+        val segmentId: String?,
+        val startIndex: Int,
+        val endIndex: Int
+    )
+
+    private fun replacePlaceholderWithQrImage(
+        docId: String,
+        placeholder: String,
+        imageUrl: String,
+        accessToken: String
+    ) {
         val getReq = HttpRequest.newBuilder()
             .uri(URI.create("https://docs.googleapis.com/v1/documents/$docId"))
             .header("Authorization", "Bearer $accessToken")
@@ -253,76 +266,94 @@ object GoogleDocLetterService {
         if (getResp.statusCode() !in 200..299) return
 
         val docJson = json.parseToJsonElement(getResp.body()).jsonObject
-        var headerId = docJson["headers"]?.jsonObject?.entries?.firstOrNull()?.key
+        val occurrences = mutableListOf<PlaceholderOccurrence>()
 
-        val requests = buildJsonArray {
-            if (headerId == null) {
-                addJsonObject {
-                    putJsonObject("createHeader") {
-                        putJsonObject("sectionLocation") { put("type", "DEFAULT") }
-                        put("type", "DEFAULT")
+        fun scanStructuralElements(elements: JsonArray?, segmentId: String?) {
+            if (elements == null) return
+            for (el in elements) {
+                val obj = el.jsonObject
+                obj["paragraph"]?.jsonObject?.get("elements")?.jsonArray?.forEach { pEl ->
+                    val pObj = pEl.jsonObject
+                    val textRun = pObj["textRun"]?.jsonObject
+                    val content = textRun?.get("content")?.jsonPrimitive?.contentOrNull
+                    val baseStart = pObj["startIndex"]?.jsonPrimitive?.intOrNull
+                    if (content != null && baseStart != null) {
+                        var searchFrom = 0
+                        while (true) {
+                            val idx = content.indexOf(placeholder, searchFrom, ignoreCase = true)
+                            if (idx < 0) break
+                            occurrences.add(
+                                PlaceholderOccurrence(
+                                    segmentId = segmentId,
+                                    startIndex = baseStart + idx,
+                                    endIndex = baseStart + idx + placeholder.length
+                                )
+                            )
+                            searchFrom = idx + placeholder.length
+                        }
+                    }
+                }
+                obj["table"]?.jsonObject?.get("tableRows")?.jsonArray?.forEach { rowEl ->
+                    rowEl.jsonObject["tableCells"]?.jsonArray?.forEach { cellEl ->
+                        scanStructuralElements(cellEl.jsonObject["content"]?.jsonArray, segmentId)
                     }
                 }
             }
         }
 
-        if (headerId == null) {
-            val batchBody = buildJsonObject { put("requests", requests) }.toString()
-            val batchReq = HttpRequest.newBuilder()
-                .uri(URI.create("https://docs.googleapis.com/v1/documents/$docId:batchUpdate"))
-                .header("Authorization", "Bearer $accessToken")
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(batchBody, StandardCharsets.UTF_8))
-                .build()
-            val batchResp = httpClient.send(batchReq, HttpResponse.BodyHandlers.ofString())
-            if (batchResp.statusCode() in 200..299) {
-                val refetchResp = httpClient.send(getReq, HttpResponse.BodyHandlers.ofString())
-                if (refetchResp.statusCode() in 200..299) {
-                    val refetchJson = json.parseToJsonElement(refetchResp.body()).jsonObject
-                    headerId = refetchJson["headers"]?.jsonObject?.entries?.firstOrNull()?.key
-                }
-            }
+        // Scan main document body
+        scanStructuralElements(docJson["body"]?.jsonObject?.get("content")?.jsonArray, null)
+
+        // Scan headers and footers in case {X1} is placed there
+        docJson["headers"]?.jsonObject?.forEach { (hId, hVal) ->
+            scanStructuralElements(hVal.jsonObject["content"]?.jsonArray, hId)
+        }
+        docJson["footers"]?.jsonObject?.forEach { (fId, fVal) ->
+            scanStructuralElements(fVal.jsonObject["content"]?.jsonArray, fId)
         }
 
-        if (headerId != null) {
-            val imgRequests = buildJsonArray {
+        if (occurrences.isEmpty()) return
+
+        // Process in reverse order (highest startIndex first) so earlier indices do not shift
+        val sortedOccurrences = occurrences.sortedWith(
+            compareBy<PlaceholderOccurrence> { it.segmentId ?: "" }.thenByDescending { it.startIndex }
+        )
+
+        val requests = buildJsonArray {
+            for (occ in sortedOccurrences) {
+                addJsonObject {
+                    putJsonObject("deleteContentRange") {
+                        putJsonObject("range") {
+                            if (occ.segmentId != null) put("segmentId", occ.segmentId)
+                            put("startIndex", occ.startIndex)
+                            put("endIndex", occ.endIndex)
+                        }
+                    }
+                }
                 addJsonObject {
                     putJsonObject("insertInlineImage") {
                         putJsonObject("location") {
-                            put("segmentId", headerId)
-                            put("index", 0)
+                            if (occ.segmentId != null) put("segmentId", occ.segmentId)
+                            put("index", occ.startIndex)
                         }
                         put("uri", imageUrl)
                         putJsonObject("objectSize") {
-                            putJsonObject("height") { put("magnitude", 34.0); put("unit", "PT") }
-                            putJsonObject("width") { put("magnitude", 34.0); put("unit", "PT") }
+                            putJsonObject("height") { put("magnitude", 42.0); put("unit", "PT") }
+                            putJsonObject("width") { put("magnitude", 42.0); put("unit", "PT") }
                         }
-                    }
-                }
-                addJsonObject {
-                    putJsonObject("updateParagraphStyle") {
-                        putJsonObject("range") {
-                            put("segmentId", headerId)
-                            put("startIndex", 0)
-                            put("endIndex", 1)
-                        }
-                        putJsonObject("paragraphStyle") {
-                            put("alignment", "END")
-                        }
-                        put("fields", "alignment")
                     }
                 }
             }
-
-            val imgBody = buildJsonObject { put("requests", imgRequests) }.toString()
-            val imgReq = HttpRequest.newBuilder()
-                .uri(URI.create("https://docs.googleapis.com/v1/documents/$docId:batchUpdate"))
-                .header("Authorization", "Bearer $accessToken")
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(imgBody, StandardCharsets.UTF_8))
-                .build()
-            httpClient.send(imgReq, HttpResponse.BodyHandlers.ofString())
         }
+
+        val batchBody = buildJsonObject { put("requests", requests) }.toString()
+        val batchReq = HttpRequest.newBuilder()
+            .uri(URI.create("https://docs.googleapis.com/v1/documents/$docId:batchUpdate"))
+            .header("Authorization", "Bearer $accessToken")
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(batchBody, StandardCharsets.UTF_8))
+            .build()
+        httpClient.send(batchReq, HttpResponse.BodyHandlers.ofString())
     }
 
     private fun buildPlaceholderMap(
@@ -352,8 +383,9 @@ object GoogleDocLetterService {
             .toLongOrNull()
 
         val fullSalaryText = if (amountLong != null && amountLong > 0) {
+            val formattedNum = BulkLetterService.formatIndianNumber(amountLong)
             val wordsText = BulkLetterService.convertToIndianRupeesWords(amountLong)
-            "Rs. $amountLong/- ($wordsText)"
+            "Rs. $formattedNum/- ($wordsText)"
         } else {
             emp.salary
         }
