@@ -2,6 +2,7 @@ package com.example
 
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.google.zxing.qrcode.QRCodeWriter
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
@@ -25,10 +26,13 @@ object BrandAssets {
         }
     }
 
-    fun generateQrDataUri(content: String, sizePx: Int = 84): String {
+    fun generateQrDataUri(content: String, sizePx: Int = 150): String {
         try {
             if (content.isBlank()) return ""
-            val hints = mapOf<EncodeHintType, Any>(EncodeHintType.MARGIN to 1)
+            val hints = mapOf<EncodeHintType, Any>(
+                EncodeHintType.MARGIN to 1,
+                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L
+            )
             val bitMatrix = QRCodeWriter().encode(
                 content,
                 BarcodeFormat.QR_CODE,

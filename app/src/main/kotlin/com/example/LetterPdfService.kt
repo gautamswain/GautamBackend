@@ -86,7 +86,7 @@ object LetterPdfService {
 
         val qrTopRight = if (secretCode.isNotBlank()) {
             val qrUri = BrandAssets.generateQrDataUri(secretCode)
-            if (qrUri.isNotBlank()) """<div style="position: fixed; top: 8mm; right: 12mm; z-index: 10;"><img src="$qrUri" alt="QR" style="width: 48px; height: 48px; border: none;" /></div>""" else ""
+            if (qrUri.isNotBlank()) """<div style="position: fixed; top: 6mm; right: 10mm; z-index: -1; opacity: 0.35; margin: 0; padding: 0;"><img src="$qrUri" alt="QR" style="width: 34px; height: 34px; display: block; border: none;" /></div>""" else ""
         } else {
             ""
         }
