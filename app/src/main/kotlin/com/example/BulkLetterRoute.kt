@@ -522,29 +522,31 @@ object BulkLetterService {
             .substringBefore(".")
             .toLongOrNull()
 
+        val cleanSalary = emp.salary.trim()
+        val amountLong = cleanSalary
+            .replace("Rs.", "", ignoreCase = true)
+            .replace("rs", "", ignoreCase = true)
+            .replace("/-", "")
+            .replace(",", "")
+            .replace(" ", "")
+            .substringBefore(".")
+            .toLongOrNull()
+
         val salaryReplacedTemplate = if (amountLong != null && amountLong > 0) {
-            val formattedDigits = formatIndianNumber(amountLong)
             val wordsText = convertToIndianRupeesWords(amountLong)
-            if (rawTemplate.contains("{12}")) {
-                rawTemplate
-                    .replace("{11}", mapper(formattedDigits))
-                    .replace("{12}", mapper(wordsText))
-            } else {
-                val fullSalaryStr = "Rs. $formattedDigits/- ($wordsText)"
-                rawTemplate
-                    .replace("Rs.{11}/-", mapper(fullSalaryStr))
-                    .replace("Rs. {11}/-", mapper(fullSalaryStr))
-                    .replace("Rs.{11}", mapper(fullSalaryStr))
-                    .replace("Rs. {11}", mapper(fullSalaryStr))
-                    .replace("{11}", mapper(fullSalaryStr))
-            }
+            val fullSalaryStr = "Rs. $amountLong/- ($wordsText)"
+            rawTemplate
+                .replace("Rs.{11}/-", mapper(fullSalaryStr))
+                .replace("Rs. {11}/-", mapper(fullSalaryStr))
+                .replace("Rs.{11}", mapper(fullSalaryStr))
+                .replace("Rs. {11}", mapper(fullSalaryStr))
+                .replace("{11}", mapper(fullSalaryStr))
         } else {
             val fallback = emp.salary.ifBlank { "Salary Missing" }
             rawTemplate
                 .replace("Rs.{11}/-", mapper(fallback))
                 .replace("Rs. {11}/-", mapper(fallback))
                 .replace("{11}", mapper(fallback))
-                .replace("{12}", "")
         }
 
         val probVal = probationPeriod.ifBlank { "Probation Period Missing" }
