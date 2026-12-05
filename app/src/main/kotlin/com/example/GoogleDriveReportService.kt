@@ -6,6 +6,7 @@ import com.google.api.client.json.gson.GsonFactory
 import com.google.api.services.drive.Drive
 import com.google.api.services.drive.DriveScopes
 import com.google.api.services.drive.model.File
+import com.google.api.services.drive.model.Permission
 import com.google.auth.http.HttpCredentialsAdapter
 import com.google.auth.oauth2.UserCredentials
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +47,25 @@ object GoogleDriveReportService {
         return Drive.Builder(transport, jsonFactory, HttpCredentialsAdapter(credentials))
             .setApplicationName(APPLICATION_NAME)
             .build()
+    }
+
+    /**
+     * ଫାଇଲ୍‌ରେ "Anyone with the link" -> "Viewer" (role = "reader", type = "anyone") ଅନୁମତି ଦିଏ,
+     * ଯାହାଫଳରେ ଲିଙ୍କ୍ ଥିବା ବ୍ୟକ୍ତି କେବଳ View ଏବଂ Download କରିପାରିବେ (Edit କରିପାରିବେ ନାହିଁ)।
+     */
+    private fun makeFilePublicViewer(driveService: Drive, fileId: String) {
+        if (fileId.isBlank()) return
+        try {
+            val permission = Permission().apply {
+                type = "anyone"
+                role = "reader"
+            }
+            driveService.permissions().create(fileId, permission)
+                .setFields("id")
+                .execute()
+        } catch (e: Exception) {
+            logger.warn("Failed to set public viewer permission for fileId $fileId: ${e.message}", e)
+        }
     }
 
     private fun getOrCreateAdhikarHrFolder(driveService: Drive): String {
@@ -117,7 +137,11 @@ object GoogleDriveReportService {
                 .setFields("id, name")
                 .execute()
 
-            mapOf("id" to (uploadedFile.id ?: ""), "name" to (uploadedFile.name ?: ""))
+            val uploadedId = uploadedFile.id ?: ""
+            // ଅପଲୋଡ୍ ହେବା ମାତ୍ରେ Anyone with the link (Viewer - View/Download only) ସେଟ୍ କରେ
+            makeFilePublicViewer(driveService, uploadedId)
+
+            mapOf("id" to uploadedId, "name" to (uploadedFile.name ?: ""))
         } catch (e: Exception) {
             logger.error("Error in uploadStaffFile for empCode $empCode: ${e.message}", e)
             throw e
@@ -198,6 +222,7 @@ object GoogleDriveReportService {
             throw e
         }
     }
+
     suspend fun getGoogleAccessToken(): String = withContext(Dispatchers.IO) {
         val clientId = System.getenv("GOOGLE_CLIENT_ID")
             ?: throw IllegalStateException("GOOGLE_CLIENT_ID environment variable not set")
@@ -216,5 +241,4 @@ object GoogleDriveReportService {
         credentials.accessToken?.tokenValue
             ?: throw IllegalStateException("Failed to obtain Google OAuth access token")
     }
-
 }
