@@ -157,7 +157,23 @@ fun Route.newJoiningRouting() {
                         return formatter.formatCellValue(cell).trim()
                     }
 
-                    for (row in sheet.drop(1).take(10)) {
+                    
+
+
+			// Auto-detect header row ("Sl.No") so banner titles in Row 1 don't break parsing
+                    var headerRowIndex = 0
+                    for (r in 0..minOf(5, sheet.lastRowNum)) {
+                        val candidateRow = sheet.getRow(r) ?: continue
+                        val c0 = getCellString(candidateRow, 0).lowercase().replace(".", "").trim()
+                        val c1 = getCellString(candidateRow, 1).lowercase().trim()
+                        if (c0 == "slno" || c1.contains("emp name") || c1.contains("employee name")) {
+                            headerRowIndex = r
+                            break
+                        }
+                    }
+
+                    for (row in sheet.drop(headerRowIndex + 1).take(25)) {
+
                         val slNo = getCellString(row, 0)
                         val rawEmpName = getCellString(row, 1)
 
