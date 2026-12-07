@@ -154,7 +154,19 @@ fun Route.newJoiningRouting() {
 
                     fun getCellString(row: org.apache.poi.ss.usermodel.Row, index: Int): String {
                         val cell = row.getCell(index) ?: return ""
-                        return formatter.formatCellValue(cell).trim()
+                        return when (cell.cellType) {
+                            org.apache.poi.ss.usermodel.CellType.NUMERIC -> {
+                                if (org.apache.poi.ss.usermodel.DateUtil.isCellDateFormatted(cell)) {
+                                    formatter.formatCellValue(cell).trim()
+                                } else {
+                                    java.math.BigDecimal.valueOf(cell.numericCellValue)
+                                        .stripTrailingZeros()
+                                        .toPlainString()
+                                        .trim()
+                                }
+                            }
+                            else -> formatter.formatCellValue(cell).trim()
+                        }
                     }
 
                     
