@@ -16,122 +16,13 @@ import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoField
 import java.util.Locale
 
-data class DesignationEntity(
-    val slno: String,
-    val designation: String,
-    val tier: String,
-    val degcode: String,
-    val department: String,
-    val shtcode: String
-)
-
-object MasterDataRepository {
-    private var cachedBranches: List<String> = emptyList()
-    private var cachedDesignations: List<DesignationEntity> = emptyList()
-    private var lastFetchTime: Long = 0L
-    private const val TTL_MS = 10 * 60 * 1000L // 10 minutes
-
-    // Clear/refresh cache helper method
-    @Synchronized
-    fun clearCache() {
-        cachedBranches = emptyList()
-        cachedDesignations = emptyList()
-        lastFetchTime = 0L
-    }
-
-    // Fetch official branch names dynamically with 10-minute TTL cache
-    @Synchronized
-    fun getOfficialBranches(): List<String> {
-        val now = System.currentTimeMillis()
-        if (cachedBranches.isNotEmpty() && (now - lastFetchTime < TTL_MS)) {
-            return cachedBranches
-        }
-
-        val branchList = mutableListOf<String>()
-        val conn = TursoDatabaseService.getConnection()
-        if (conn != null) {
-            try {
-                val pstmt = conn.prepareStatement("SELECT branchname FROM BranchDetails")
-                val rs = pstmt.executeQuery()
-                while (rs.next()) {
-                    val bName = rs.getString("branchname") ?: rs.getString(1)
-                    if (!bName.isNullOrBlank()) {
-                        branchList.add(bName.trim())
-                    }
-                }
-                rs.close()
-                pstmt.close()
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                try { conn.close() } catch (_: Exception) {}
-            }
-        }
-        
-        // Fallback list if DB connection fails or table is empty
-        if (branchList.isEmpty()) {
-            cachedBranches = listOf(
-                "Barpali", "Sohela", "Padampur", "Kesinga", "Tarbha", "Th.Rampur", "Koraput", "Kotpad",
-                "Semeliguda", "Mathili", "Ambadola", "Rayagada", "Karanjia", "Keonjhar", "Ghatagaon",
-                "Anandpur", "Raikia", "Baliguda", "Phulbani", "Kamarda", "Agarapada", "Bhadrak",
-                "Chandikhol", "Chhatia", "Haripur", "Jajpur Town", "Salepur", "Adaspur", "Banki",
-                "Baranga", "Kandarpur", "Phulanakhara", "Balakati", "Puri", "Sakhigopal", "Balugaon",
-                "Malkangiri", "Kalampur"
-            )
-        } else {
-            cachedBranches = branchList
-        }
-        lastFetchTime = now
-        return cachedBranches
-    }
-
-    // Fetch official designations dynamically with 10-minute TTL cache
-    @Synchronized
-    fun getOfficialDesignations(): List<DesignationEntity> {
-        val now = System.currentTimeMillis()
-        if (cachedDesignations.isNotEmpty() && (now - lastFetchTime < TTL_MS)) {
-            return cachedDesignations
-        }
-
-        val list = mutableListOf<DesignationEntity>()
-        val conn = TursoDatabaseService.getConnection()
-        if (conn != null) {
-            try {
-                val pstmt = conn.prepareStatement("SELECT Designationslno, designation, tier, degcode, department, shtcode FROM Designation")
-                val rs = pstmt.executeQuery()
-                while (rs.next()) {
-                    list.add(
-                        DesignationEntity(
-                            slno = rs.getString("Designationslno") ?: rs.getString(1) ?: "",
-                            designation = rs.getString("designation") ?: rs.getString(2) ?: "",
-                            tier = rs.getString("tier") ?: rs.getString(3) ?: "",
-                            degcode = rs.getString("degcode") ?: rs.getString(4) ?: "",
-                            department = rs.getString("department") ?: rs.getString(5) ?: "",
-                            shtcode = rs.getString("shtcode") ?: rs.getString(6) ?: ""
-                        )
-                    )
-                }
-                rs.close()
-                pstmt.close()
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                try { conn.close() } catch (_: Exception) {}
-            }
-        }
-        cachedDesignations = list
-        lastFetchTime = now
-        return cachedDesignations
-    }
-}
-
 fun Route.newJoiningRouting() {
     post("/api/turso/newjoining") {
         val multipart = call.receiveMultipart()
         val employeeList = mutableListOf<NewJMasterDto>()
         val formatter = DataFormatter()
 
-        // Load official branches dynamically and build normalized lookup map for typo rectification
+        // Load official branches dynamically and build normalized lookup map
         val officialBranches = MasterDataRepository.getOfficialBranches()
         val branchLookup = officialBranches.associateBy { it.lowercase().replace(Regex("[^a-z0-9]"), "") }
 
@@ -158,19 +49,20 @@ fun Route.newJoiningRouting() {
             }
         }
 
-        // Helper function to rectify and standardize branch name
-        fun rectifyBranchName(rawBranch: String): String {
+        // Strict Branch lookup: returns canonical DB branchname if matched, otherwise returns raw trimmed input
+        // so Stage 1 triggers [Branch: ...] rectification instead of silently passing an invalid branch.
+        fun resolveBranchStrict(rawBranch: String): String {
             val clean = rawBranch.trim()
             if (clean.isBlank()) return ""
             val key = clean.lowercase().replace(Regex("[^a-z0-9]"), "")
-            return branchLookup[key] ?: officialBranches.find { it.equals(clean, ignoreCase = true) } 
-                ?: clean.lowercase().split(Regex("\\s+")).joinToString(" ") { word ->
-                    word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ENGLISH) else it.toString() }
-                }
+            return branchLookup[key]
+                ?: officialBranches.find { it.equals(clean, ignoreCase = true) }
+                ?: clean
         }
 
-        // Helper function to rectify and standardize designation against Designation table (supporting shtcode aliases)
-        fun rectifyDesignation(rawDesignation: String): String {
+        // Strict Designation lookup: matches Designation table or shtcode aliases; returns raw input if unmatched
+        // so Stage 1 triggers [Designation: ...] rectification.
+        fun resolveDesignationStrict(rawDesignation: String): String {
             val clean = rawDesignation.trim()
             if (clean.isBlank()) return ""
             val normalized = clean.lowercase().replace(".", "").replace(Regex("\\s+"), " ").trim()
@@ -181,16 +73,13 @@ fun Route.newJoiningRouting() {
                 ?: fullDesignationMap[clean.lowercase()]
                 ?: fullDesignationMap[alphanumericKey]
                 ?: officialDesignations.find { it.designation.equals(clean, ignoreCase = true) }?.designation
-                ?: clean.lowercase().split(Regex("\\s+")).joinToString(" ") { word ->
-                    word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ENGLISH) else it.toString() }
-                }
+                ?: clean
         }
 
-        // Helper function to clean, validate, and standardize date format to yyyy-MM-dd with 1950 year pivot
         fun cleanAndFormatDate(rawDate: String): String {
             val cleanStr = rawDate.trim()
             if (cleanStr.isBlank()) return ""
-            
+
             val customFormatterD = DateTimeFormatterBuilder()
                 .appendPattern("d-MMM-")
                 .appendValueReduced(ChronoField.YEAR, 2, 2, 1950)
@@ -228,7 +117,6 @@ fun Route.newJoiningRouting() {
             return rawDate.trim()
         }
 
-        // Helper function to convert uppercase/raw strings into Proper Case (Title Case)
         fun toProperCase(text: String): String {
             if (text.isBlank()) return ""
             return text.trim().lowercase().split(Regex("\\s+"))
@@ -237,7 +125,6 @@ fun Route.newJoiningRouting() {
                 }
         }
 
-        // Helper to clean and format address strings into Proper Case while preserving punctuation and abbreviations
         fun cleanAddress(rawAddress: String): String {
             if (rawAddress.isBlank()) return ""
             val normalized = rawAddress.replace("\r\n", ", ")
@@ -264,18 +151,15 @@ fun Route.newJoiningRouting() {
                     val inputStream: InputStream = fileBytes.inputStream()
                     val workbook = WorkbookFactory.create(inputStream)
                     val sheet = workbook.getSheetAt(0)
-                    
+
                     fun getCellString(row: org.apache.poi.ss.usermodel.Row, index: Int): String {
                         val cell = row.getCell(index) ?: return ""
                         return formatter.formatCellValue(cell).trim()
                     }
 
-                    // Skip header row and process up to 10 rows
                     for (row in sheet.drop(1).take(10)) {
                         val slNo = getCellString(row, 0)
                         val rawEmpName = getCellString(row, 1)
-
-                        println("Row Check -> Sl.No: '$slNo', Emp Name: '$rawEmpName'")
 
                         if (slNo.isNotBlank() && rawEmpName.isNotBlank() && slNo.lowercase() != "sl.no") {
                             val rawAadhar = getCellString(row, 13)
@@ -292,8 +176,8 @@ fun Route.newJoiningRouting() {
                                 empName = toProperCase(rawEmpName),
                                 fathersName = toProperCase(getCellString(row, 2)),
                                 dob = cleanAndFormatDate(rawDob),
-                                designation = rectifyDesignation(getCellString(row, 4)), // Rectified & validated against Designation table
-                                branchName = rectifyBranchName(getCellString(row, 5)), // Rectified & validated against BranchDetails table
+                                designation = resolveDesignationStrict(getCellString(row, 4)),
+                                branchName = resolveBranchStrict(getCellString(row, 5)),
                                 areaName = toProperCase(getCellString(row, 6)),
                                 dojInAdhikar = cleanAndFormatDate(rawDojAdhikar),
                                 dojInBranch = cleanAndFormatDate(rawDojBranch),

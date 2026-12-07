@@ -123,15 +123,267 @@ fun resolveDesignationFromDb(conn: Connection, rawDesignation: String): String {
         ?: shtcodeMap[alphanumericKey]
         ?: fullDesignationMap[clean.lowercase()]
         ?: fullDesignationMap[alphanumericKey]
-        ?: clean.lowercase().split(Regex("\\s+")).joinToString(" ") { word ->
-            word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ENGLISH) else it.toString() }
-        }
+        ?: clean
 }
 
 fun Route.commentsQueueRoute() {
 
-    // 1. Add any record (MUP / NewJ / RewJ / MSG) to Comments Queue
-    //    Automatically detects duplicate in MasterData -> sets separater = 'RewJ' & attaches existing Code_2
+    // =========================================================================
+    // DIRECT MASTERDATA WRITE A: New Joining (NO Comments/NewJ queue)
+    // =========================================================================
+    post("/api/turso/insert-newj") {
+        val conn = TursoDatabaseService.getConnection()
+            ?: return@post call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "Database connection failed"))
+
+        try {
+            val bodyText = call.receiveText()
+            val rootObj = Json.parseToJsonElement(bodyText).jsonObject
+            val detailsObj = rootObj["employee"]?.jsonObject ?: rootObj
+
+            fun str(vararg keys: String): String {
+                for (k in keys) {
+                    val v = detailsObj[k]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?: rootObj[k]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!v.isNullOrBlank()) return v
+                }
+                return ""
+            }
+
+            val empName = str("emp_name", "empName", "employee_name_3")
+            val fathersName = str("fathers_name", "fathersName", "fathers_name_4")
+            val designation = str("designation", "designation_7")
+            val branchName = str("branch_name", "branchName", "branch_name_9")
+
+            if (empName.isBlank() || designation.isBlank() || branchName.isBlank()) {
+                conn.close()
+                return@post call.respond(
+                    HttpStatusCode.BadRequest,
+                    mapOf("error" to "Missing required fields: empName, designation, or branchName")
+                )
+            }
+
+            // Generate next ADKRxxxx using Last 5th + 5 == Last 3rd + 3 sequence verification
+            val recentCodeNums = mutableListOf<Int>()
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery(
+                    """
+                    SELECT CAST(SUBSTR(TRIM(Code_2), 5) AS INTEGER) AS code_num
+                    FROM MasterData
+                    WHERE UPPER(TRIM(Code_2)) LIKE 'ADKR%'
+                    ORDER BY CAST(SUBSTR(TRIM(Code_2), 5) AS INTEGER) DESC
+                    LIMIT 5
+                    """.trimIndent()
+                ).use { rs ->
+                    while (rs.next()) {
+                        val num = rs.getInt("code_num")
+                        if (num > 0) recentCodeNums.add(num)
+                    }
+                }
+            }
+
+            if (recentCodeNums.size < 5) {
+                conn.close()
+                return@post call.respond(
+                    HttpStatusCode.Conflict,
+                    mapOf("error" to "Code sequence check failed: fewer than 5 ADKR records found in MasterData")
+                )
+            }
+
+            val candidateFrom5th = recentCodeNums[4] + 5
+            val candidateFrom3rd = recentCodeNums[2] + 3
+
+            if (candidateFrom5th != candidateFrom3rd) {
+                conn.close()
+                return@post call.respond(
+                    HttpStatusCode.Conflict,
+                    mapOf(
+                        "error" to "Code sequence mismatch! Last 5th (${recentCodeNums[4]} + 5 = $candidateFrom5th) != Last 3rd (${recentCodeNums[2]} + 3 = $candidateFrom3rd)."
+                    )
+                )
+            }
+
+            val generatedCode = String.format(Locale.ENGLISH, "ADKR%04d", candidateFrom5th)
+            val designationVal = resolveDesignationFromDb(conn, designation)
+
+            var nextMasterSl = candidateFrom5th
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery("SELECT COALESCE(MAX(CAST(sl_no_1 AS INTEGER)), 0) + 1 FROM MasterData").use { rs ->
+                    if (rs.next() && rs.getInt(1) > 0) {
+                        nextMasterSl = rs.getInt(1)
+                    }
+                }
+            }
+            conn.close()
+
+            val dojVal = DateUtils.toExcelSerial(wef_or_doj(detailsObj))
+
+            val insertMasterSql = """
+                INSERT INTO MasterData (
+                    sl_no_1, Code_2, employee_name_3, fathers_name_4, gender_5, dob_6, designation_7, department_8, branch_name_9, 
+                    doj_in_adhikar_10, present_address_11, permanent_address_12, highest_educational_qualification_13, 
+                    personal_contact_number_14, contact_no_2_15, aadhar_card_no_16, pan_card_no_17, bank_name_19, 
+                    bank_account_number_20, ifsc_code_bank_branch_name_21, esi_no_22, epf_uan_no_23,
+                    company_name_starting_from_current_to_old_26, designationbackcompany_27,
+                    interviewed_31, email61_personal_52, emp_status_35, emp_status_temp_36, slary_37
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '1', '1', '1'
+                )
+            """.trimIndent()
+
+            val masterArgs = listOf(
+                nextMasterSl.toString(),
+                generatedCode,
+                empName,
+                fathersName,
+                str("gender"),
+                DateUtils.toExcelSerial(str("dob")),
+                designationVal,
+                str("department"),
+                branchName,
+                dojVal,
+                str("present_address", "presentAddress"),
+                str("permanent_address", "permanentAddress"),
+                str("education"),
+                str("contact_no", "contactNo", "mobileNo"),
+                str("contactno_2", "contactno2"),
+                str("aadhar_no", "aadharNo"),
+                str("pan_no", "panNo"),
+                str("bank_name", "bankName"),
+                str("account_no", "accountNo"),
+                str("ifsc_code", "ifscCode"),
+                str("esi"),
+                str("uan_no", "uanNo"),
+                str("company_experience", "companyExperience", "company_name_starting_from_current_to_old_26"),
+                str("designationbackcompany", "designationbackcompany_27"),
+                str("interviewd_by", "interviewdBy", "interviewed_31"),
+                str("email")
+            )
+
+            val (masterOk, masterResp) = executeTursoHttpSql(insertMasterSql, masterArgs)
+            if (!masterOk) {
+                println("DIRECT INSERT-NEWJ FAILED: $masterResp")
+                return@post call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "MasterData Insert Failed: $masterResp"))
+            }
+
+            triggerReportMeServiceAsync()
+
+            val joiningMsg = "Mr. $empName Joined at $branchName branch as $designationVal - Code- $generatedCode"
+            println("DIRECT INSERT-NEWJ SUCCESS: code=$generatedCode | $joiningMsg")
+            call.respond(
+                HttpStatusCode.OK,
+                mapOf(
+                    "status" to "confirmed",
+                    "code" to generatedCode,
+                    "message" to joiningMsg
+                )
+            )
+        } catch (e: Exception) {
+            try { conn.close() } catch (_: Exception) {}
+            e.printStackTrace()
+            call.respond(HttpStatusCode.InternalServerError, mapOf("error" to (e.message ?: "Direct insert-newj failed")))
+        }
+    }
+
+    // =========================================================================
+    // DIRECT MASTERDATA WRITE B: Re-Joining Existing ADKRxxxx (NO RewJ queue)
+    // =========================================================================
+    post("/api/turso/rejoin-existing") {
+        val conn = TursoDatabaseService.getConnection()
+            ?: return@post call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "Database connection failed"))
+
+        try {
+            val bodyText = call.receiveText()
+            val rootObj = Json.parseToJsonElement(bodyText).jsonObject
+            val detailsObj = rootObj["employee"]?.jsonObject ?: rootObj
+
+            fun str(vararg keys: String): String {
+                for (k in keys) {
+                    val v = detailsObj[k]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?: rootObj[k]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!v.isNullOrBlank()) return v
+                }
+                return ""
+            }
+
+            val existingEmpId = str("existingCode", "Code_2", "existing_emp_id", "empId").uppercase()
+            if (!existingEmpId.matches(Regex("^ADKR\\d+$"))) {
+                conn.close()
+                return@post call.respond(
+                    HttpStatusCode.BadRequest,
+                    mapOf("error" to "Valid existingCode (ADKRxxxx) is required for rejoin-existing")
+                )
+            }
+
+            val empName = str("emp_name", "empName", "employee_name_3")
+            val branchName = str("branch_name", "branchName", "branch_name_9")
+            val designation = str("designation", "designation_7")
+            val dojVal = DateUtils.toExcelSerial(wef_or_doj(detailsObj))
+            val designationVal = resolveDesignationFromDb(conn, designation)
+            conn.close()
+
+            val args = mutableListOf<String>()
+            val setParts = mutableListOf<String>()
+
+            fun addIfPresent(col: String, value: String) {
+                if (value.isNotBlank()) {
+                    setParts.add("$col = ?")
+                    args.add(value)
+                }
+            }
+
+            addIfPresent("emp_status_35", "1")
+            addIfPresent("emp_status_temp_36", "1")
+            addIfPresent("slary_37", "1")
+            addIfPresent("employee_name_3", empName)
+            addIfPresent("fathers_name_4", str("fathers_name", "fathersName"))
+            addIfPresent("gender_5", str("gender"))
+            addIfPresent("dob_6", DateUtils.toExcelSerial(str("dob")))
+            addIfPresent("designation_7", designationVal)
+            addIfPresent("branch_name_9", branchName)
+            addIfPresent("doj_in_adhikar_10", dojVal)
+            addIfPresent("present_address_11", str("present_address", "presentAddress"))
+            addIfPresent("permanent_address_12", str("permanent_address", "permanentAddress"))
+            addIfPresent("highest_educational_qualification_13", str("education"))
+            addIfPresent("personal_contact_number_14", str("contact_no", "contactNo", "mobileNo"))
+            addIfPresent("contact_no_2_15", str("contactno_2", "contactno2"))
+            addIfPresent("aadhar_card_no_16", str("aadhar_no", "aadharNo"))
+            addIfPresent("pan_card_no_17", str("pan_no", "panNo"))
+            addIfPresent("bank_name_19", str("bank_name", "bankName"))
+            addIfPresent("bank_account_number_20", str("account_no", "accountNo"))
+            addIfPresent("ifsc_code_bank_branch_name_21", str("ifsc_code", "ifscCode"))
+            addIfPresent("esi_no_22", str("esi"))
+            addIfPresent("epf_uan_no_23", str("uan_no", "uanNo"))
+            addIfPresent("email61_personal_52", str("email"))
+
+            args.add(existingEmpId)
+            val updateSql = "UPDATE MasterData SET ${setParts.joinToString(", ")} WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?))"
+            val (updateOk, updateResp) = executeTursoHttpSql(updateSql, args)
+
+            if (!updateOk) {
+                println("DIRECT REJOIN-EXISTING FAILED: $updateResp")
+                return@post call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "MasterData Rejoin Update Failed: $updateResp"))
+            }
+
+            triggerReportMeServiceAsync()
+
+            val rejoinMsg = "Mr. $empName at $branchName Branch as $designationVal re-joined confirmed ($existingEmpId)"
+            println("DIRECT REJOIN-EXISTING SUCCESS: code=$existingEmpId | $rejoinMsg")
+            call.respond(
+                HttpStatusCode.OK,
+                mapOf(
+                    "status" to "confirmed",
+                    "code" to existingEmpId,
+                    "message" to rejoinMsg
+                )
+            )
+        } catch (e: Exception) {
+            try { conn.close() } catch (_: Exception) {}
+            e.printStackTrace()
+            call.respond(HttpStatusCode.InternalServerError, mapOf("error" to (e.message ?: "Direct rejoin-existing failed")))
+        }
+    }
+
+    // 1. Add MUP / MSG record to Comments Queue (blocks NewJ / RewJ queuing)
     post("/api/turso/add-to-queue") {
         try {
             val bodyText = call.receiveText()
@@ -142,7 +394,7 @@ fun Route.commentsQueueRoute() {
             }
 
             val slno = jsonElement?.get("slno")?.jsonPrimitive?.contentOrNull?.ifBlank { "1" } ?: "1"
-            var separater = (jsonElement?.get("separater")?.jsonPrimitive?.contentOrNull
+            val separater = (jsonElement?.get("separater")?.jsonPrimitive?.contentOrNull
                 ?: jsonElement?.get("separator")?.jsonPrimitive?.contentOrNull
                 ?: "MUP").ifBlank { "MUP" }
             var jsonDetails = jsonElement?.get("jsondetails")?.jsonPrimitive?.contentOrNull
@@ -151,7 +403,12 @@ fun Route.commentsQueueRoute() {
             val wef = (jsonElement?.get("wef")?.jsonPrimitive?.contentOrNull
                 ?: java.time.LocalDate.now().toString()).ifBlank { java.time.LocalDate.now().toString() }
 
-            var matchedOldCode = ""
+            if (separater.equals("NewJ", ignoreCase = true) || separater.equals("RewJ", ignoreCase = true)) {
+                return@post call.respond(
+                    HttpStatusCode.BadRequest,
+                    mapOf("error" to "Queuing NewJ/RewJ to Comments is disabled. Use /api/turso/insert-newj or /api/turso/rejoin-existing directly.")
+                )
+            }
 
             if (separater.equals("MUP", ignoreCase = true)) {
                 val conn = TursoDatabaseService.getConnection()
@@ -182,78 +439,6 @@ fun Route.commentsQueueRoute() {
                 }
             }
 
-            if (separater.equals("NewJ", ignoreCase = true) || separater.equals("RewJ", ignoreCase = true)) {
-                val conn = TursoDatabaseService.getConnection()
-                if (conn != null) {
-                    try {
-                        val detailsObj = Json.parseToJsonElement(jsonDetails).jsonObject
-                        fun dStr(vararg keys: String): String {
-                            for (k in keys) {
-                                val v = detailsObj[k]?.jsonPrimitive?.contentOrNull?.trim()
-                                if (!v.isNullOrBlank()) return v
-                            }
-                            return ""
-                        }
-
-                        val explicitOldCode = dStr("Code_2", "existing_emp_id", "empId")
-                        if (explicitOldCode.isNotBlank()) {
-                            matchedOldCode = explicitOldCode
-                        } else {
-                            val aadhar = dStr("aadhar_no", "aadharNo").replace(Regex("[^0-9]"), "")
-                            val pan = dStr("pan_no", "panNo").uppercase().replace(Regex("[^A-Z0-9]"), "")
-                            val acc = dStr("account_no", "accountNo").replace(Regex("[^0-9]"), "")
-                            val empName = dStr("emp_name", "empName").lowercase()
-                            val fatherName = dStr("fathers_name", "fathersName").lowercase()
-
-                            val conditions = mutableListOf<String>()
-                            val params = mutableListOf<String>()
-
-                            if (aadhar.length >= 10) {
-                                conditions.add("REPLACE(TRIM(aadhar_card_no_16), ' ', '') = ?")
-                                params.add(aadhar)
-                            }
-                            if (pan.length == 10) {
-                                conditions.add("UPPER(TRIM(pan_card_no_17)) = ?")
-                                params.add(pan)
-                            }
-                            if (acc.length >= 9) {
-                                conditions.add("TRIM(bank_account_number_20) = ?")
-                                params.add(acc)
-                            }
-                            if (empName.isNotBlank() && fatherName.isNotBlank()) {
-                                conditions.add("(LOWER(TRIM(employee_name_3)) = ? AND LOWER(TRIM(fathers_name_4)) = ?)")
-                                params.add(empName)
-                                params.add(fatherName)
-                            }
-
-                            if (conditions.isNotEmpty()) {
-                                val dupSql = "SELECT TRIM(Code_2) FROM MasterData WHERE UPPER(TRIM(Code_2)) LIKE 'ADKR%' AND (${conditions.joinToString(" OR ")}) ORDER BY rowid DESC LIMIT 1"
-                                val ps = conn.prepareStatement(dupSql)
-                                params.forEachIndexed { idx, p -> ps.setString(idx + 1, p) }
-                                val rs = ps.executeQuery()
-                                if (rs.next()) {
-                                    matchedOldCode = rs.getString(1)?.trim().orEmpty()
-                                }
-                                rs.close()
-                                ps.close()
-                            }
-                        }
-
-                        if (matchedOldCode.isNotBlank()) {
-                            separater = "RewJ"
-                            val updatedMap = detailsObj.toMutableMap()
-                            updatedMap["Code_2"] = JsonPrimitive(matchedOldCode)
-                            updatedMap["existing_emp_id"] = JsonPrimitive(matchedOldCode)
-                            jsonDetails = JsonObject(updatedMap).toString()
-                        }
-                    } catch (e: Exception) {
-                        println("DUPLICATE CHECK WARNING: ${e.message}")
-                    } finally {
-                        try { conn.close() } catch (_: Exception) {}
-                    }
-                }
-            }
-
             var (ok, resp) = executeTursoHttpSql(
                 "INSERT INTO Comments (slno, separater, jsondetails, wef) VALUES (?, ?, ?, ?)",
                 listOf(slno, separater, jsonDetails, wef)
@@ -269,32 +454,23 @@ fun Route.commentsQueueRoute() {
             }
 
             if (ok) {
-                val msg = if (separater == "RewJ") {
-                    "Duplicate found ($matchedOldCode) -> Added to queue as RewJ with Code attached"
-                } else {
-                    "Record successfully added to queue"
-                }
-                println("TURSO HTTP INSERT SUCCESS: separater=$separater, slno=$slno, code=$matchedOldCode")
                 call.respond(
                     HttpStatusCode.OK,
                     mapOf(
                         "status" to "success",
                         "separater" to separater,
-                        "code" to matchedOldCode,
-                        "message" to msg
+                        "message" to "Record successfully added to queue"
                     )
                 )
             } else {
-                println("TURSO HTTP INSERT FAILED: $resp")
                 call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "Turso Error: $resp"))
             }
         } catch (t: Throwable) {
-            println("ADD-TO-QUEUE ERROR: ${t.javaClass.name}: ${t.message}")
             call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "${t.javaClass.simpleName}: ${t.message}"))
         }
     }
 
-    // 2. STAGE 1: Fetch Comments with formatted 'display_message' for NewJ & RewJ
+    // 2. Fetch Comments with formatted 'display_message'
     get("/api/turso/comments/{separater}") {
         val separater = call.parameters["separater"] ?: "PENDING"
         val conn = TursoDatabaseService.getConnection()
@@ -333,17 +509,11 @@ fun Route.commentsQueueRoute() {
                                 ?: jsonElement["code"]?.jsonPrimitive?.contentOrNull
                                 ?: jsonElement["empId"]?.jsonPrimitive?.contentOrNull
                                 ?: ""
-                            val branch = jsonElement["branch_name"]?.jsonPrimitive?.contentOrNull
-                                ?: jsonElement["branchName"]?.jsonPrimitive?.contentOrNull
-                                ?: jsonElement["branch_name_9"]?.jsonPrimitive?.contentOrNull
-                                ?: ""
                             val desig = jsonElement["designation"]?.jsonPrimitive?.contentOrNull
                                 ?: jsonElement["designation_7"]?.jsonPrimitive?.contentOrNull
                                 ?: ""
 
                             displayMsg = when (separater.uppercase()) {
-                                "NEWJ" -> "New Joining: $empName ($code2) at $branch as $desig"
-                                "REWJ" -> "Re-Joining: $empName ($code2) at $branch as $desig"
                                 "MUP" -> "Master Update: $empName ($code2) - Desig: $desig"
                                 else -> "Event: $empName ($code2)"
                             }
@@ -363,321 +533,6 @@ fun Route.commentsQueueRoute() {
         } catch (e: Exception) {
             try { conn.close() } catch (_: Exception) {}
             call.respond(HttpStatusCode.InternalServerError, mapOf("error" to (e.localizedMessage ?: "Failed to fetch comments")))
-        }
-    }
-
-    // 3A. STAGE 2A: Confirm NewJ (1-Click New Joining) ->
-    //     a) Fetch jsonDetails from Comments table
-    //     b) Insert into MasterData with generated Code_2 and emp_status_35='1', emp_status_temp_36='1'
-    //     c) Update existing NewJ comment row -> CONF
-    //     d) Post MSG & run ReportMeService in background
-    post("/api/turso/confirm-newj/{id}") {
-        val commentId = call.parameters["id"]
-            ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing id"))
-
-        val conn = TursoDatabaseService.getConnection()
-            ?: return@post call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "Database connection failed"))
-
-        try {
-            var storedJson = ""
-
-            val selectPs = conn.prepareStatement("SELECT jsondetails, wef FROM Comments WHERE CAST(COALESCE(id, rowid) AS TEXT) = TRIM(?)")
-            selectPs.setString(1, commentId)
-            val rs = selectPs.executeQuery()
-            if (rs.next()) {
-                storedJson = rs.getString("jsondetails") ?: ""
-            }
-            rs.close()
-            selectPs.close()
-
-            if (storedJson.isBlank()) {
-                conn.close()
-                return@post call.respond(HttpStatusCode.NotFound, mapOf("error" to "Comment details not found"))
-            }
-
-            val detailsObj = Json.parseToJsonElement(storedJson).jsonObject
-
-            fun str(vararg keys: String): String {
-                for (k in keys) {
-                    val v = detailsObj[k]?.jsonPrimitive?.contentOrNull?.trim()
-                    if (!v.isNullOrBlank()) return v
-                }
-                return ""
-            }
-
-            val empName = str("emp_name", "empName", "employee_name_3")
-            val fathersName = str("fathers_name", "fathersName", "fathers_name_4")
-            val designation = str("designation", "designation_7")
-            val branchName = str("branch_name", "branchName", "branch_name_9")
-
-            // 1. Generate new Code_2 (ADKRXXXX)
-            // 1. Generate new Code_2 (ADKRXXXX) using Last 5th + 5 == Last 3rd + 3 verification rule
-            val recentCodeNums = mutableListOf<Int>()
-            conn.createStatement().use { stmt ->
-                stmt.executeQuery(
-                    """
-                    SELECT CAST(SUBSTR(TRIM(Code_2), 5) AS INTEGER) AS code_num
-                    FROM MasterData
-                    WHERE UPPER(TRIM(Code_2)) LIKE 'ADKR%'
-                    ORDER BY CAST(SUBSTR(TRIM(Code_2), 5) AS INTEGER) DESC
-                    LIMIT 5
-                    """.trimIndent()
-                ).use { rs ->
-                    while (rs.next()) {
-                        val num = rs.getInt("code_num")
-                        if (num > 0) recentCodeNums.add(num)
-                    }
-                }
-            }
-
-            if (recentCodeNums.size < 5) {
-                conn.close()
-                return@post call.respond(
-                    HttpStatusCode.Conflict,
-                    mapOf("error" to "Code sequence check failed: fewer than 5 ADKR records found in MasterData")
-                )
-            }
-
-            // recentCodeNums is ordered DESC: index 0 = last 1st, index 2 = last 3rd, index 4 = last 5th
-            val candidateFrom5th = recentCodeNums[4] + 5
-            val candidateFrom3rd = recentCodeNums[2] + 3
-
-            if (candidateFrom5th != candidateFrom3rd) {
-                conn.close()
-                return@post call.respond(
-                    HttpStatusCode.Conflict,
-                    mapOf(
-                        "error" to "Code sequence mismatch! Last 5th (${recentCodeNums[4]} + 5 = $candidateFrom5th) != Last 3rd (${recentCodeNums[2]} + 3 = $candidateFrom3rd). Check MasterData sequence before confirming."
-                    )
-                )
-            }
-
-            val generatedCode = String.format(Locale.ENGLISH, "ADKR%04d", candidateFrom5th)
-
-            // Get max slno for comments
-            var nextSlNo = 1
-            val maxSlStmt = conn.createStatement()
-            val maxSlRs = maxSlStmt.executeQuery("SELECT COALESCE(MAX(CAST(slno AS INTEGER)), 0) + 1 FROM Comments")
-            if (maxSlRs.next()) {
-                nextSlNo = maxSlRs.getInt(1)
-            }
-            maxSlRs.close()
-            maxSlStmt.close()
-            conn.close()
-
-            val dojVal = DateUtils.toExcelSerial(wef_or_doj(detailsObj))
-
-            val tempConn = TursoDatabaseService.getConnection()
-            val designationVal = try {
-                if (tempConn != null) resolveDesignationFromDb(tempConn, designation) else designation
-            } finally {
-                try { tempConn?.close() } catch (_: Exception) {}
-            }
-
-            val insertMasterSql = """
-                INSERT INTO MasterData (
-                    sl_no_1, Code_2, employee_name_3, fathers_name_4, gender_5, dob_6, designation_7, department_8, branch_name_9, 
-                    doj_in_adhikar_10, present_address_11, permanent_address_12, highest_educational_qualification_13, 
-                    personal_contact_number_14, contact_no_2_15, aadhar_card_no_16, pan_card_no_17, bank_name_19, 
-                    bank_account_number_20, ifsc_code_bank_branch_name_21, esi_no_22, epf_uan_no_23,
-                    company_name_starting_from_current_to_old_26, designationbackcompany_27,
-                    interviewed_31, email61_personal_52, emp_status_35, emp_status_temp_36, slary_37
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '1', '1', '1'
-                )
-            """.trimIndent()
-
-            val masterArgs = listOf(
-                nextSlNo.toString(),
-                generatedCode,
-                empName,
-                fathersName,
-                str("gender"),
-                DateUtils.toExcelSerial(str("dob")),
-                designationVal,
-                str("department"),
-                branchName,
-                dojVal,
-                str("present_address", "presentAddress"),
-                str("permanent_address", "permanentAddress"),
-                str("education"),
-                str("contact_no", "contactNo"),
-                str("contactno_2", "contactno2"),
-                str("aadhar_no", "aadharNo"),
-                str("pan_no", "panNo"),
-                str("bank_name", "bankName"),
-                str("account_no", "accountNo"),
-                str("ifsc_code", "ifscCode"),
-                str("esi"),
-                str("uan_no", "uanNo"),
-                str("company_experience", "companyExperience", "company_name_starting_from_current_to_old_26"),
-                str("designationbackcompany", "designationbackcompany_27"),
-                str("interviewd_by", "interviewdBy", "interviewed_31"),
-                str("email")
-            )
-
-            val (masterOk, masterResp) = executeTursoHttpSql(insertMasterSql, masterArgs)
-            if (!masterOk) {
-                println("MASTERDATA INSERT FAILED: $masterResp")
-                call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "MasterData Insert Failed: $masterResp"))
-                return@post
-            }
-
-            executeTursoHttpSql(
-                "UPDATE Comments SET separater = 'CONF' WHERE CAST(COALESCE(id, rowid) AS TEXT) = TRIM(?)",
-                listOf(commentId)
-            )
-
-            val joiningMsg = "Mr. $empName Joined at $branchName branch as $designationVal - Code- $generatedCode"
-            val (msgOk, msgResp) = executeTursoHttpSql(
-                "INSERT INTO Comments (slno, separater, jsondetails, wef) VALUES (?, ?, ?, ?)",
-                listOf(nextSlNo.toString(), "MSG", joiningMsg, dojVal)
-            )
-            if (!msgOk && msgResp.contains("Comments.id", ignoreCase = true)) {
-                executeTursoHttpSql(
-                    "INSERT INTO Comments (id, slno, separater, jsondetails, wef) VALUES ((SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) + 1 FROM Comments), ?, ?, ?, ?)",
-                    listOf(nextSlNo.toString(), "MSG", joiningMsg, dojVal)
-                )
-            }
-
-            // Refresh reports table in background
-            triggerReportMeServiceAsync()
-
-            println("NEWJ CONFIRMED: code=$generatedCode | msg=$joiningMsg")
-            call.respond(
-                HttpStatusCode.OK,
-                mapOf(
-                    "status" to "confirmed",
-                    "code" to generatedCode,
-                    "message" to joiningMsg
-                )
-            )
-        } catch (e: Exception) {
-            e.printStackTrace()
-            call.respond(HttpStatusCode.InternalServerError, mapOf("error" to (e.message ?: "Confirm NewJ failed")))
-        }
-    }
-
-    // 3B. STAGE 2B: Confirm RewJ (1-Click Re-Joining) ->
-    //     a) Update existing ADKRXXXX row in MasterData (emp_status_35='1', emp_status_temp_36='1', slary_37='1')
-    //     b) Update RewJ comment row -> CONF
-    //     c) Post MSG & run ReportMeService in background
-    post("/api/turso/confirm-rewj/{id}") {
-        val commentId = call.parameters["id"]
-            ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing id"))
-
-        val conn = TursoDatabaseService.getConnection()
-            ?: return@post call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "Database connection failed"))
-
-        try {
-            var storedJson = ""
-
-            val selectPs = conn.prepareStatement("SELECT jsondetails, wef FROM Comments WHERE CAST(COALESCE(id, rowid) AS TEXT) = TRIM(?)")
-            selectPs.setString(1, commentId)
-            val rs = selectPs.executeQuery()
-            if (rs.next()) {
-                storedJson = rs.getString("jsondetails") ?: ""
-            }
-            rs.close()
-            selectPs.close()
-
-            if (storedJson.isBlank()) {
-                conn.close()
-                return@post call.respond(HttpStatusCode.NotFound, mapOf("error" to "Comment details not found"))
-            }
-
-            val detailsObj = Json.parseToJsonElement(storedJson).jsonObject
-
-            fun str(vararg keys: String): String {
-                for (k in keys) {
-                    val v = detailsObj[k]?.jsonPrimitive?.contentOrNull?.trim()
-                    if (!v.isNullOrBlank()) return v
-                }
-                return ""
-            }
-
-            val empName = str("emp_name", "empName", "employee_name_3")
-            val branchName = str("branch_name", "branchName", "branch_name_9")
-            val designation = str("designation", "designation_7")
-            val existingEmpId = str("Code_2", "existing_emp_id", "empId")
-
-            val dojVal = DateUtils.toExcelSerial(wef_or_doj(detailsObj))
-            val designationVal = resolveDesignationFromDb(conn, designation)
-
-            val args = mutableListOf<String>()
-            val setParts = mutableListOf<String>()
-
-            fun addIfPresent(col: String, value: String) {
-                if (value.isNotBlank()) {
-                    setParts.add("$col = ?")
-                    args.add(value)
-                }
-            }
-
-            addIfPresent("emp_status_35", "1")
-            addIfPresent("emp_status_temp_36", "1")
-            addIfPresent("slary_37", "1")
-            addIfPresent("employee_name_3", empName)
-            addIfPresent("fathers_name_4", str("fathers_name", "fathersName"))
-            addIfPresent("gender_5", str("gender"))
-            addIfPresent("dob_6", DateUtils.toExcelSerial(str("dob")))
-            addIfPresent("designation_7", designationVal)
-            addIfPresent("branch_name_9", branchName)
-            addIfPresent("doj_in_adhikar_10", dojVal)
-            addIfPresent("present_address_11", str("present_address", "presentAddress"))
-            addIfPresent("permanent_address_12", str("permanent_address", "permanentAddress"))
-            addIfPresent("highest_educational_qualification_13", str("education"))
-            addIfPresent("personal_contact_number_14", str("contact_no", "contactNo"))
-            addIfPresent("contact_no_2_15", str("contactno_2", "contactno2"))
-            addIfPresent("aadhar_card_no_16", str("aadhar_no", "aadharNo"))
-            addIfPresent("pan_card_no_17", str("pan_no", "panNo"))
-            addIfPresent("bank_name_19", str("bank_name", "bankName"))
-            addIfPresent("bank_account_number_20", str("account_no", "accountNo"))
-            addIfPresent("ifsc_code_bank_branch_name_21", str("ifsc_code", "ifscCode"))
-            addIfPresent("esi_no_22", str("esi"))
-            addIfPresent("epf_uan_no_23", str("uan_no", "uanNo"))
-            addIfPresent("email61_personal_52", str("email"))
-
-            args.add(existingEmpId)
-            val updateSql = "UPDATE MasterData SET ${setParts.joinToString(", ")} WHERE UPPER(TRIM(Code_2)) = UPPER(TRIM(?))"
-            val (updateOk, updateResp) = executeTursoHttpSql(updateSql, args)
-
-            if (!updateOk) {
-                println("MASTERDATA REWJ UPDATE FAILED: $updateResp")
-                call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "MasterData RewJ Update Failed: $updateResp"))
-                return@post
-            }
-
-            executeTursoHttpSql("UPDATE Comments SET separater = 'CONF' WHERE CAST(COALESCE(id, rowid) AS TEXT) = TRIM(?)", listOf(commentId))
-
-            val rejoinMsg = "Mr $empName at $branchName Branch as $designationVal rejained confirmed"
-            val (msgOk, msgResp) = executeTursoHttpSql(
-                "INSERT INTO Comments (slno, separater, jsondetails, wef) VALUES (?, ?, ?, ?)",
-                listOf("0", "MSG", rejoinMsg, dojVal)
-            )
-            if (!msgOk && msgResp.contains("Comments.id", ignoreCase = true)) {
-                executeTursoHttpSql(
-                    "INSERT INTO Comments (id, slno, separater, jsondetails, wef) VALUES ((SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) + 1 FROM Comments), ?, ?, ?, ?)",
-                    listOf("0", "MSG", rejoinMsg, dojVal)
-                )
-            }
-
-            // Refresh reports table in background
-            triggerReportMeServiceAsync()
-
-            println("REWJ CONFIRMED: code=$existingEmpId | msg=$rejoinMsg")
-            call.respond(
-                HttpStatusCode.OK,
-                mapOf(
-                    "status" to "confirmed",
-                    "code" to existingEmpId,
-                    "message" to rejoinMsg
-                )
-            )
-        } catch (e: Exception) {
-            try { conn.close() } catch (_: Exception) {}
-            e.printStackTrace()
-            call.respond(HttpStatusCode.InternalServerError, mapOf("error" to (e.message ?: "Confirm RewJ failed")))
         }
     }
 
@@ -729,7 +584,6 @@ fun Route.commentsQueueRoute() {
 
             executeTursoHttpSql("UPDATE Comments SET separater = 'CONF' WHERE CAST(COALESCE(id, rowid) AS TEXT) = TRIM(?)", listOf(commentId))
 
-            // Refresh reports table in background
             triggerReportMeServiceAsync()
 
             call.respond(HttpStatusCode.OK, mapOf("status" to "confirmed", "message" to "Confirmed & MasterData updated"))
@@ -739,7 +593,7 @@ fun Route.commentsQueueRoute() {
         }
     }
 
-    // 5. Reject any pending comment (MUP / NewJ / RewJ)
+    // 5. Reject any pending comment
     post("/api/turso/reject-mup/{id}") {
         val commentId = call.parameters["id"]
             ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing id"))
