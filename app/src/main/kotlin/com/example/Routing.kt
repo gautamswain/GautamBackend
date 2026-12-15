@@ -25,13 +25,13 @@ fun Application.configureRouting() {
         post("/api/turso/upsert-salary-history") {
             val req = call.receive<SalaryHistoryUpsertRequest>()
             val count = TursoDatabaseService.upsertSalaryHistoryBatch(req.records)
-            call.respond(mapOf("status" to "success", "upserted" to count, "month" to req.month))
+            call.respond(TursoBatchResultResponse(status = "success", count = count, month = req.month))
         }
 
         post("/api/turso/update-masterdata-salaryhistory") {
             val req = call.receive<MasterDataHistoryBatchRequest>()
             val count = TursoDatabaseService.updateMasterDataSalaryHistoryBatch(req.updates)
-            call.respond(mapOf("status" to "success", "updated" to count))
+            call.respond(TursoBatchResultResponse(status = "success", count = count))
         }
     }
 }

@@ -70,3 +70,10 @@ data class SalaryHistoryIdRecord(
     val emp_id_2: String = "",
     val month: String = ""
 )
+
+@Serializable
+data class TursoBatchResultResponse(
+    val status: String,
+    val count: Int,
+    val month: String = ""
+)
