@@ -345,72 +345,46 @@ fun getMaxSalaryHistoryId(): Int {
     fun upsertSalaryHistoryBatch(records: List<SalaryHistoryUpsertItem>): Int {
         if (records.isEmpty()) return 0
         val conn = getConnection() ?: return 0
-        val sql = """
-            INSERT OR REPLACE INTO SalaryHistory (
-                id, slno, month, sl_no_1, emp_id_2, employee_name_3,
-                designation_7, department_8, branch_name_9, portfolio_7,
-                paid_days_8, basic_da_9, hra_10, conveyance_11,
-                medical_allowance_12, education_allowance_13,
-                lunch_canteen_allownance_14, special_allowance_15,
-                hravariable_39, other_allowance_17, daaosa_40,
-                arrears_increment_41, epf55_49, esi56_50,
-                professional_tax_22, tds_42, staff_loan_43,
-                staff_advance_44, others_45, other_earnings_46,
-                gross_earnings_28, gross_deductions_29, net_amount_30,
-                status_00, bank_account_number_20,
-                ifsc_code_bank_branch_name_21, bank_name_19, backsalarygive
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?
-            );
-        """.trimIndent()
+        fun esc(v: String): String = v.replace("'", "''")
 
         return try {
             var count = 0
-            conn.prepareStatement(sql).use { pstmt ->
+            conn.createStatement().use { stmt ->
                 for (r in records) {
-                    pstmt.setInt(1, r.id)
-                    pstmt.setInt(2, r.slno)
-                    pstmt.setString(3, r.month)
-                    pstmt.setString(4, r.slNo1)
-                    pstmt.setString(5, r.empId2)
-                    pstmt.setString(6, r.employeeName3)
-                    pstmt.setString(7, r.designation7)
-                    pstmt.setString(8, r.department8)
-                    pstmt.setString(9, r.branchName9)
-                    pstmt.setString(10, r.portfolio7)
-                    pstmt.setDouble(11, r.paidDays8)
-                    pstmt.setDouble(12, r.basicDa9)
-                    pstmt.setDouble(13, r.hra10)
-                    pstmt.setDouble(14, r.conveyance11)
-                    pstmt.setDouble(15, r.medicalAllowance12)
-                    pstmt.setDouble(16, r.educationAllowance13)
-                    pstmt.setDouble(17, r.lunchCanteenAllowance14)
-                    pstmt.setDouble(18, r.specialAllowance15)
-                    pstmt.setDouble(19, r.hravariable39)
-                    pstmt.setDouble(20, r.otherAllowance17)
-                    pstmt.setDouble(21, r.daaosa40)
-                    pstmt.setDouble(22, r.arrearsIncrement41)
-                    pstmt.setDouble(23, r.epf5549)
-                    pstmt.setDouble(24, r.esi5650)
-                    pstmt.setDouble(25, r.professionalTax22)
-                    pstmt.setDouble(26, r.tds42)
-                    pstmt.setDouble(27, r.staffLoan43)
-                    pstmt.setDouble(28, r.staffAdvance44)
-                    pstmt.setDouble(29, r.others45)
-                    pstmt.setDouble(30, r.otherEarnings46)
-                    pstmt.setDouble(31, r.grossEarnings28)
-                    pstmt.setDouble(32, r.grossDeductions29)
-                    pstmt.setDouble(33, r.netAmount30)
-                    pstmt.setString(34, r.status00)
-                    pstmt.setString(35, r.bankAccountNumber20)
-                    pstmt.setString(36, r.ifscCodeBankBranchName21)
-                    pstmt.setString(37, r.bankName19)
-                    pstmt.setString(38, r.backsalarygive)
-                    pstmt.execute()
-count++
+                    val sql = """
+                        INSERT OR REPLACE INTO SalaryHistory (
+                            id, slno, month, sl_no_1, emp_id_2, employee_name_3,
+                            designation_7, department_8, branch_name_9, portfolio_7,
+                            paid_days_8, basic_da_9, hra_10, conveyance_11,
+                            medical_allowance_12, education_allowance_13,
+                            lunch_canteen_allownance_14, special_allowance_15,
+                            hravariable_39, other_allowance_17, daaosa_40,
+                            arrears_increment_41, epf55_49, esi56_50,
+                            professional_tax_22, tds_42, staff_loan_43,
+                            staff_advance_44, others_45, other_earnings_46,
+                            gross_earnings_28, gross_deductions_29, net_amount_30,
+                            status_00, bank_account_number_20,
+                            ifsc_code_bank_branch_name_21, bank_name_19, backsalarygive
+                        ) VALUES (
+                            ${r.id}, ${r.slno}, '${esc(r.month)}', '${esc(r.slNo1)}',
+                            '${esc(r.empId2)}', '${esc(r.employeeName3)}',
+                            '${esc(r.designation7)}', '${esc(r.department8)}',
+                            '${esc(r.branchName9)}', '${esc(r.portfolio7)}',
+                            ${r.paidDays8}, ${r.basicDa9}, ${r.hra10}, ${r.conveyance11},
+                            ${r.medicalAllowance12}, ${r.educationAllowance13},
+                            ${r.lunchCanteenAllowance14}, ${r.specialAllowance15},
+                            ${r.hravariable39}, ${r.otherAllowance17}, ${r.daaosa40},
+                            ${r.arrearsIncrement41}, ${r.epf5549}, ${r.esi5650},
+                            ${r.professionalTax22}, ${r.tds42}, ${r.staffLoan43},
+                            ${r.staffAdvance44}, ${r.others45}, ${r.otherEarnings46},
+                            ${r.grossEarnings28}, ${r.grossDeductions29}, ${r.netAmount30},
+                            '${esc(r.status00)}', '${esc(r.bankAccountNumber20)}',
+                            '${esc(r.ifscCodeBankBranchName21)}', '${esc(r.bankName19)}',
+                            '${esc(r.backsalarygive)}'
+                        );
+                    """.trimIndent()
+                    stmt.execute(sql)
+                    count++
                 }
             }
             count
@@ -425,6 +399,7 @@ count++
     fun updateMasterDataSalaryHistoryBatch(updates: List<MasterDataHistoryUpdateItem>): Int {
         if (updates.isEmpty()) return 0
         val conn = getConnection() ?: return 0
+        fun esc(v: String): String = v.replace("'", "''")
 
         return try {
             val cols = mutableSetOf<String>()
@@ -438,15 +413,15 @@ count++
 
             val codeCol = listOf("emp_id_2", "code_2", "a3", "code").firstOrNull { cols.contains(it) } ?: "Code_2"
             val histCol = listOf("salaryhistory63", "a64").firstOrNull { cols.contains(it) } ?: "salaryhistory63"
-            val sql = "UPDATE MasterData SET \"$histCol\" = ? WHERE UPPER(TRIM(\"$codeCol\")) = UPPER(?);"
 
             var updated = 0
-            conn.prepareStatement(sql).use { pstmt ->
+            conn.createStatement().use { stmt ->
                 for (u in updates) {
-                    val newHist = u.salaryhistory63.ifBlank { u.a64 }
-                    pstmt.setString(1, newHist)
-                    pstmt.setString(2, u.code.trim())
-                    updated += pstmt.executeUpdate()
+                    val newHist = esc(u.salaryhistory63.ifBlank { u.a64 })
+                    val empCode = esc(u.code.trim())
+                    val sql = "UPDATE MasterData SET \"$histCol\" = '$newHist' WHERE UPPER(TRIM(\"$codeCol\")) = UPPER('$empCode');"
+                    stmt.execute(sql)
+                    updated++
                 }
             }
             updated
