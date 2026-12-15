@@ -2,6 +2,15 @@ package com.example
 
 import java.util.Locale
 
+data class DesignationEntity(
+    val slno: String = "",
+    val designation: String = "",
+    val tier: String = "",
+    val degcode: String = "",
+    val department: String = "",
+    val shtcode: String = ""
+)
+
 object DesignationRepository {
     fun getOfficialDesignations(): List<DesignationEntity> {
         val list = mutableListOf<DesignationEntity>()
