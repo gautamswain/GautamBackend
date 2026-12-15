@@ -409,8 +409,8 @@ fun getMaxSalaryHistoryId(): Int {
                     pstmt.setString(36, r.ifscCodeBankBranchName21)
                     pstmt.setString(37, r.bankName19)
                     pstmt.setString(38, r.backsalarygive)
-                    pstmt.executeUpdate()
-                    count++
+                    pstmt.execute()
+count++
                 }
             }
             count
