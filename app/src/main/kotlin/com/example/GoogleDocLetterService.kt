@@ -47,7 +47,10 @@ object GoogleDocLetterService {
         passcode: String,
         accessToken: String
     ): ByteArray = withContext(Dispatchers.IO) {
-        val copyBody = buildJsonObject { put("name", tempTitle) }.toString()
+        val copyBody = buildJsonObject {
+            put("name", tempTitle)
+            put("mimeType", "application/vnd.google-apps.document")
+        }.toString()
         val copyReq = HttpRequest.newBuilder()
             .uri(URI.create("https://www.googleapis.com/drive/v3/files/$templateDocId/copy"))
             .header("Authorization", "Bearer $accessToken")
@@ -415,8 +418,12 @@ object GoogleDocLetterService {
         val effectiveDesignation = row.promoTo?.takeIf { it.isNotBlank() } ?: emp.designation
         val effectiveAddress = formatAddressForLetter(row.address?.takeIf { it.isNotBlank() } ?: emp.presentAddress)
         val effectiveDolOrWef = row.dol?.takeIf { it.isNotBlank() }
+            ?: emp.dol.takeIf { it.isNotBlank() }
             ?: row.wef?.takeIf { it.isNotBlank() }
-            ?: resolvedWef.ifBlank { emp.dol }
+            ?: resolvedWef
+        val effectiveWef = row.wef?.takeIf { it.isNotBlank() }
+            ?: emp.dol.takeIf { it.isNotBlank() }
+            ?: resolvedWef
         val interviewDate = BulkLetterService.calculateInterviewDate(emp.doj).ifBlank { emp.doj }
 
         val amountLong = emp.salary.trim()
@@ -428,10 +435,15 @@ object GoogleDocLetterService {
             .substringBefore(".")
             .toLongOrNull()
 
+        val salaryWordsOnly = if (amountLong != null && amountLong > 0) {
+            BulkLetterService.convertToIndianRupeesWords(amountLong)
+        } else {
+            ""
+        }
+
         val fullSalaryText = if (amountLong != null && amountLong > 0) {
             val formattedNum = BulkLetterService.formatIndianNumber(amountLong)
-            val wordsText = BulkLetterService.convertToIndianRupeesWords(amountLong)
-            "Rs. $formattedNum/- ($wordsText)"
+            "Rs. $formattedNum/- ($salaryWordsOnly)"
         } else {
             emp.salary
         }
@@ -442,6 +454,7 @@ object GoogleDocLetterService {
             "Rs.{11}" to fullSalaryText,
             "Rs. {11}" to fullSalaryText,
             "{11}" to fullSalaryText,
+            "{12}" to salaryWordsOnly,
             "{1}" to emp.name,
             "{2}" to emp.code,
             "{3}" to emp.department,
@@ -451,18 +464,20 @@ object GoogleDocLetterService {
             "{7}" to (row.promoTo?.takeIf { it.isNotBlank() } ?: emp.designation),
             "{8}" to emp.doj,
             "{9}" to effectiveDolOrWef,
-            "{10}" to (row.wef?.takeIf { it.isNotBlank() } ?: resolvedWef),
+            "{10}" to effectiveWef,
             "{13}" to probationPeriod,
             "{14}" to emp.fatherName,
             "{15}" to effectiveAddress,
             "{16}" to emp.mobileNo,
             "{17}" to emp.heShe,
             "{18}" to emp.hisHer,
+            "{17_lower}" to emp.heShe.lowercase(),
+            "{18_lower}" to emp.hisHer.lowercase(),
             "{19}" to effectiveLetterDate,
             "{20}" to responsibleBranches.ifBlank { formattedEmpBranch },
             "{21}" to interviewDate,
             "{emp_mail}" to emp.email,
-            "{wef}" to (row.wef?.takeIf { it.isNotBlank() } ?: resolvedWef),
+            "{wef}" to effectiveWef,
             "{x}" to passcode
         )
     }
