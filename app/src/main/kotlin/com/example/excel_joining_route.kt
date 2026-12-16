@@ -148,89 +148,93 @@ fun Route.newJoiningRouting() {
             when (part) {
                 is PartData.FileItem -> {
                     val fileBytes = part.streamProvider().readBytes()
-                    val inputStream: InputStream = fileBytes.inputStream()
-                    val workbook = WorkbookFactory.create(inputStream)
-                    val sheet = workbook.getSheetAt(0)
+                    if (fileBytes.isNotEmpty()) {
+                        fileBytes.inputStream().use { inputStream ->
+                            WorkbookFactory.create(inputStream).use { workbook ->
+                                val sheet = workbook.getSheetAt(0)
 
-                    fun getCellString(row: org.apache.poi.ss.usermodel.Row, index: Int): String {
-                        val cell = row.getCell(index) ?: return ""
-                        return when (cell.cellType) {
-                            org.apache.poi.ss.usermodel.CellType.NUMERIC -> {
-                                if (org.apache.poi.ss.usermodel.DateUtil.isCellDateFormatted(cell)) {
-                                    formatter.formatCellValue(cell).trim()
-                                } else {
-                                    java.math.BigDecimal.valueOf(cell.numericCellValue)
-                                        .stripTrailingZeros()
-                                        .toPlainString()
-                                        .trim()
+                                fun getCellString(row: org.apache.poi.ss.usermodel.Row, index: Int): String {
+                                    val cell = row.getCell(index) ?: return ""
+                                    return when (cell.cellType) {
+                                        org.apache.poi.ss.usermodel.CellType.NUMERIC -> {
+                                            val fmtStr = cell.cellStyle?.dataFormatString ?: ""
+                                            if (org.apache.poi.ss.usermodel.DateUtil.isCellDateFormatted(cell) || fmtStr.startsWith("00")) {
+                                                formatter.formatCellValue(cell).trim()
+                                            } else {
+                                                java.math.BigDecimal.valueOf(cell.numericCellValue)
+                                                    .stripTrailingZeros()
+                                                    .toPlainString()
+                                                    .trim()
+                                            }
+                                        }
+                                        else -> formatter.formatCellValue(cell).trim()
+                                    }
+                                }
+
+                                // Auto-detect 0-based header row ("Sl.No") so blank/title rows above it don't break parsing
+                                var headerRowIndex = 0
+                                for (r in 0..minOf(5, sheet.lastRowNum)) {
+                                    val candidateRow = sheet.getRow(r) ?: continue
+                                    val c0 = getCellString(candidateRow, 0).lowercase().replace(".", "").trim()
+                                    val c1 = getCellString(candidateRow, 1).lowercase().trim()
+                                    if (c0 == "slno" || c1.contains("emp name") || c1.contains("employee name")) {
+                                        headerRowIndex = r
+                                        break
+                                    }
+                                }
+
+                                // Iterate by explicit 0-based row index (never sheet.drop, which skips null rows)
+                                val startRow = headerRowIndex + 1
+                                val endRow = minOf(sheet.lastRowNum, headerRowIndex + 25)
+                                for (r in startRow..endRow) {
+                                    val row = sheet.getRow(r) ?: continue
+                                    val slNo = getCellString(row, 0)
+                                    val rawEmpName = getCellString(row, 1)
+
+                                    if (slNo.isNotBlank() && rawEmpName.isNotBlank() && slNo.lowercase() != "sl.no") {
+                                        val rawAadhar = getCellString(row, 13)
+                                        val rawAccount = getCellString(row, 16)
+                                        val rawDob = getCellString(row, 3)
+                                        val rawDojAdhikar = getCellString(row, 7)
+                                        val rawDojBranch = getCellString(row, 8)
+
+                                        val cleanAadhar = rawAadhar.replace(Regex("[^0-9]"), "").trim()
+                                        val cleanAccount = rawAccount.replace(Regex("[^0-9]"), "").trim()
+
+                                        val dto = NewJMasterDto(
+                                            slNo = slNo,
+                                            empName = toProperCase(rawEmpName),
+                                            fathersName = toProperCase(getCellString(row, 2)),
+                                            dob = cleanAndFormatDate(rawDob),
+                                            designation = resolveDesignationStrict(getCellString(row, 4)),
+                                            branchName = resolveBranchStrict(getCellString(row, 5)),
+                                            areaName = toProperCase(getCellString(row, 6)),
+                                            dojInAdhikar = cleanAndFormatDate(rawDojAdhikar),
+                                            dojInBranch = cleanAndFormatDate(rawDojBranch),
+                                            presentAddress = cleanAddress(getCellString(row, 9)),
+                                            permanentAddress = cleanAddress(getCellString(row, 10)),
+                                            education = getCellString(row, 11).uppercase(),
+                                            contactNo = getCellString(row, 12),
+                                            aadharNo = cleanAadhar,
+                                            panNo = getCellString(row, 14).replace(Regex("[^A-Za-z0-9]"), "").trim().uppercase(),
+                                            bankName = getCellString(row, 15).uppercase(),
+                                            accountNo = cleanAccount,
+                                            ifscCode = getCellString(row, 17).replace(Regex("[^A-Za-z0-9]"), "").trim().uppercase(),
+                                            esi = getCellString(row, 18),
+                                            uanNo = getCellString(row, 19),
+                                            gender = toProperCase(getCellString(row, 20)),
+                                            contactno2 = getCellString(row, 21),
+                                            email = getCellString(row, 22).lowercase(),
+                                            companyExperience = getCellString(row, 23),
+                                            refferencedBy = toProperCase(getCellString(row, 24)),
+                                            interviewdBy = toProperCase(getCellString(row, 25))
+                                        )
+                                        employeeList.add(dto)
+                                    }
                                 }
                             }
-                            else -> formatter.formatCellValue(cell).trim()
                         }
                     }
-
-                    
-
-
-			// Auto-detect header row ("Sl.No") so banner titles in Row 1 don't break parsing
-                    var headerRowIndex = 0
-                    for (r in 0..minOf(5, sheet.lastRowNum)) {
-                        val candidateRow = sheet.getRow(r) ?: continue
-                        val c0 = getCellString(candidateRow, 0).lowercase().replace(".", "").trim()
-                        val c1 = getCellString(candidateRow, 1).lowercase().trim()
-                        if (c0 == "slno" || c1.contains("emp name") || c1.contains("employee name")) {
-                            headerRowIndex = r
-                            break
-                        }
-                    }
-
-                    for (row in sheet.drop(headerRowIndex + 1).take(25)) {
-
-                        val slNo = getCellString(row, 0)
-                        val rawEmpName = getCellString(row, 1)
-
-                        if (slNo.isNotBlank() && rawEmpName.isNotBlank() && slNo.lowercase() != "sl.no") {
-                            val rawAadhar = getCellString(row, 13)
-                            val rawAccount = getCellString(row, 16)
-                            val rawDob = getCellString(row, 3)
-                            val rawDojAdhikar = getCellString(row, 7)
-                            val rawDojBranch = getCellString(row, 8)
-
-                            val cleanAadhar = rawAadhar.replace(Regex("[^0-9]"), "").trim()
-                            val cleanAccount = rawAccount.replace(Regex("[^0-9]"), "").trim()
-
-                            val dto = NewJMasterDto(
-                                slNo = slNo,
-                                empName = toProperCase(rawEmpName),
-                                fathersName = toProperCase(getCellString(row, 2)),
-                                dob = cleanAndFormatDate(rawDob),
-                                designation = resolveDesignationStrict(getCellString(row, 4)),
-                                branchName = resolveBranchStrict(getCellString(row, 5)),
-                                areaName = toProperCase(getCellString(row, 6)),
-                                dojInAdhikar = cleanAndFormatDate(rawDojAdhikar),
-                                dojInBranch = cleanAndFormatDate(rawDojBranch),
-                                presentAddress = cleanAddress(getCellString(row, 9)),
-                                permanentAddress = cleanAddress(getCellString(row, 10)),
-                                education = getCellString(row, 11).uppercase(),
-                                contactNo = getCellString(row, 12),
-                                aadharNo = cleanAadhar,
-                                panNo = getCellString(row, 14).replace(Regex("[^A-Za-z0-9]"), "").trim().uppercase(),
-                                bankName = getCellString(row, 15).uppercase(),
-                                accountNo = cleanAccount,
-                                ifscCode = getCellString(row, 17).replace(Regex("[^A-Za-z0-9]"), "").trim().uppercase(),
-                                esi = getCellString(row, 18),
-                                uanNo = getCellString(row, 19),
-                                gender = toProperCase(getCellString(row, 20)),
-                                contactno2 = getCellString(row, 21),
-                                email = getCellString(row, 22).lowercase(),
-                                companyExperience = getCellString(row, 23),
-                                refferencedBy = toProperCase(getCellString(row, 24)),
-                                interviewdBy = toProperCase(getCellString(row, 25))
-                            )
-                            employeeList.add(dto)
-                        }
-                    }
-                    workbook.close()
                 }
                 else -> {}
             }
