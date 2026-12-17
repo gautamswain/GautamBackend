@@ -6,6 +6,8 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
 import io.ktor.http.content.*
 import io.ktor.utils.io.jvm.javaio.*
 import io.ktor.serialization.kotlinx.json.json
@@ -292,6 +294,7 @@ fun Application.module() {
         commentsQueueRoute()
         currentStaffReportRouting()
         employeeRoutes()
+        whatsAppApiRoutes(HttpClient(CIO))
         letterCodeRoutes { last4Digits, _ ->
             val matches = mutableListOf<EmployeeMatchInfo>()
             val conn = TursoDatabaseService.getConnection()
