@@ -82,8 +82,8 @@ fun Route.whatsAppApiRoutes(httpClient: HttpClient) {
         }
 
         // 2. Image thile /send-image, natuchele /send-message ku call kariba
-        val endpoint = if (hasImage) "$baileysBaseUrl/send-image" else "$baileysBaseUrl/send-message"
-        val jsonBody = if (hasImage) {
+val endpoint = if (hasImage) "$baileysBaseUrl/send-image" else "$baileysBaseUrl/send-text"
+                val jsonBody = if (hasImage) {
             buildJsonObject {
                 put("phone", target)
                 put("imageUrl", req.imageUrl!!.trim())
