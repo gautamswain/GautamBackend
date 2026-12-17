@@ -10,6 +10,8 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 @Serializable
 data class WhatsAppApiRequest(
@@ -81,24 +83,24 @@ fun Route.whatsAppApiRoutes(httpClient: HttpClient) {
 
         // 2. Image thile /send-image, natuchele /send-message ku call kariba
         val endpoint = if (hasImage) "$baileysBaseUrl/send-image" else "$baileysBaseUrl/send-message"
-        val payload = if (hasImage) {
-            mapOf(
-                "phone" to target,
-                "imageUrl" to req.imageUrl!!.trim(),
-                "caption" to req.message.trim()
-            )
+        val jsonBody = if (hasImage) {
+            buildJsonObject {
+                put("phone", target)
+                put("imageUrl", req.imageUrl!!.trim())
+                put("caption", req.message.trim())
+            }.toString()
         } else {
-            mapOf(
-                "phone" to target,
-                "message" to req.message.trim()
-            )
+            buildJsonObject {
+                put("phone", target)
+                put("message", req.message.trim())
+            }.toString()
         }
 
         try {
             val resp = httpClient.post(endpoint) {
                 contentType(ContentType.Application.Json)
                 header("x-api-key", baileysApiKey)
-                setBody(payload)
+                setBody(jsonBody)
             }
             val respBody = resp.bodyAsText()
 
