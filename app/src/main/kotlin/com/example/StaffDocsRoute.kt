@@ -244,7 +244,7 @@ private object StaffDocsHelper {
             stmt.setLong(9, driveItem.sizeBytes)
             stmt.setString(10, source)
             stmt.setString(11, uploadedAt)
-            stmt.executeUpdate()
+            stmt.execute()
         }
     }
 
@@ -258,7 +258,7 @@ private object StaffDocsHelper {
             stmt.setString(1, categories.distinct().joinToString(", "))
             stmt.setString(2, code2)
             stmt.setString(3, driveFileId)
-            stmt.executeUpdate()
+            stmt.execute()
         }
     }
 
