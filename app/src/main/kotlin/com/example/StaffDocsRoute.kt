@@ -37,10 +37,12 @@ data class StaffDocsResponse(
     val skippedDuplicates: List<String>,
     val files: List<StaffDocItem>,
     val statusMap: Map<String, String>,
+    val masterData: Map<String, String> = emptyMap(),
     val extractedData: Map<String, String> = emptyMap(),
     val verifiedSummary: String,
     val alerts: List<String>,
-    val summaryText: String
+    val summaryText: String,
+    val summaryHtml: String = ""
 )
 
 @Serializable
@@ -92,6 +94,8 @@ private object StaffDocsHelper {
         "Biodata" to ("biodata" to "Biodata verified OK"),
         "Matric Certificate" to ("matricCertificate" to "Matric certificate verified OK"),
         "Intermediate Certificate" to ("intermediateCertificate" to "Intermediate certificate verified OK"),
+        "Graduation Certificate" to ("graduationCertificate" to "Graduation certificate verified OK"),
+        "Passport Photo" to ("passportPhoto" to "Passport photo verified OK"),
         "Police Verification" to ("policeVerification" to "Police verification verified OK")
     )
 
@@ -105,6 +109,8 @@ private object StaffDocsHelper {
         "biodata" to "Biodata missing",
         "matricCertificate" to "Matric certificate missing",
         "intermediateCertificate" to "Intermediate certificate missing",
+        "graduationCertificate" to "Graduation certificate missing",
+        "passportPhoto" to "Passport photo missing",
         "policeVerification" to "Police verification missing"
     )
 
@@ -345,6 +351,92 @@ private object StaffDocsHelper {
         }
 
         return lines.joinToString("\n")
+    }
+
+    fun buildComparisonHtml(
+        info: StaffFileInfo,
+        empName: String,
+        folderUrl: String,
+        summaryFileUrl: String,
+        items: List<StaffDocItem>,
+        masterMap: Map<String, String>,
+        extractedMap: Map<String, String>,
+        statusMap: Map<String, String>
+    ): String {
+        fun findFileForCategory(categoryName: String?): StaffDocItem? {
+            if (categoryName.isNullOrBlank()) return null
+            return items.firstOrNull { item ->
+                item.categories.any { it.equals(categoryName, ignoreCase = true) }
+            }
+        }
+
+        fun row(label: String, key: String, statusKey: String, categoryName: String?): String {
+            val mVal = masterMap[key].orEmpty().ifBlank { "-" }
+            val matchedFile = findFileForCategory(categoryName)
+            val dVal = extractedMap[key].orEmpty().ifBlank {
+                if (matchedFile != null) "Available" else "Nil"
+            }
+            val rawStatus = statusMap[statusKey].orEmpty()
+            val status = when {
+                rawStatus.contains("OK", ignoreCase = true) -> "OK"
+                rawStatus.contains("missing", ignoreCase = true) -> "Missing"
+                else -> "Pending"
+            }
+            val color = if (status == "OK") "#1b5e20" else "#b71c1c"
+            val fileLinkHtml = if (matchedFile != null && matchedFile.viewUrl.isNotBlank()) {
+                """<a href="${matchedFile.viewUrl}" target="_blank" style="color:#1d4ed8;text-decoration:none;font-weight:bold;">View File</a>"""
+            } else {
+                "-"
+            }
+
+            return """
+                <tr>
+                    <td style="border:1px solid #444;padding:6px 10px;">$label</td>
+                    <td style="border:1px solid #444;padding:6px 10px;text-align:center;">$mVal</td>
+                    <td style="border:1px solid #444;padding:6px 10px;text-align:center;">$dVal</td>
+                    <td style="border:1px solid #444;padding:6px 10px;text-align:center;">$fileLinkHtml</td>
+                    <td style="border:1px solid #444;padding:6px 10px;font-weight:bold;color:$color;text-align:center;">$status</td>
+                </tr>
+            """.trimIndent()
+        }
+
+        return """
+            <div style="font-family:Arial,sans-serif;font-size:13px;">
+                <table style="border-collapse:collapse;width:100%;max-width:860px;">
+                    <tr style="background:#f3f4f6;">
+                        <td style="border:1px solid #444;padding:6px 10px;font-weight:bold;">Name:</td>
+                        <td style="border:1px solid #444;padding:6px 10px;font-weight:bold;" colspan="2">$empName</td>
+                        <td style="border:1px solid #444;padding:6px 10px;font-weight:bold;">Code:</td>
+                        <td style="border:1px solid #444;padding:6px 10px;font-weight:bold;">${info.adkrCode}</td>
+                    </tr>
+                    <tr style="background:#e5e7eb;font-weight:bold;text-align:center;">
+                        <td style="border:1px solid #444;padding:6px 10px;">Particulars</td>
+                        <td style="border:1px solid #444;padding:6px 10px;">Masterdata</td>
+                        <td style="border:1px solid #444;padding:6px 10px;">Documents</td>
+                        <td style="border:1px solid #444;padding:6px 10px;">File Link</td>
+                        <td style="border:1px solid #444;padding:6px 10px;">Status</td>
+                    </tr>
+                    ${row("Adhar", "aadhaar", "aadhaar", "Aadhaar")}
+                    ${row("PAN", "pan", "pan", "PAN")}
+                    ${row("Bank Ac:", "accountNumber", "accountNumber", "Bank Account")}
+                    ${row("IFSC Code", "ifscCode", "ifscCode", "IFSC")}
+                    ${row("VID", "voterCard", "voterCard", "Voter Card")}
+                    ${row("Driving Licence", "drivingLicence", "drivingLicence", "Driving Licence")}
+                    ${row("Police Verification", "policeVerification", "policeVerification", "Police Verification")}
+                    ${row("DOB", "dob", "dob", null)}
+                    ${row("Biodata / Resume", "biodata", "biodata", "Biodata")}
+                    ${row("Matric (10th) Certificate", "matricCertificate", "matricCertificate", "Matric Certificate")}
+                    ${row("Intermediate (+2) Certificate", "intermediateCertificate", "intermediateCertificate", "Intermediate Certificate")}
+                    ${row("Graduation / Higher Qualification", "graduationCertificate", "graduationCertificate", "Graduation Certificate")}
+                    ${row("Passport Size Photo", "passportPhoto", "passportPhoto", "Passport Photo")}
+                </table>
+                <p style="margin-top:8px;font-size:12px;">
+                    Files in Drive: <b>${items.size}</b> |
+                    <a href="$folderUrl">Open Folder</a> |
+                    <a href="$summaryFileUrl">summary${info.digits}.txt</a>
+                </p>
+            </div>
+        """.trimIndent()
     }
 }
 
@@ -590,6 +682,26 @@ fun Route.staffDocsRoutes(
                 )
                 val summaryItem = driveService.upsertTextFile(folder.id, info.summaryFileName, summaryText)
 
+                val masterMap = mapOf(
+                    "aadhaar" to master.aadhaar.orEmpty(),
+                    "pan" to master.pan.orEmpty(),
+                    "accountNumber" to master.accountNumber.orEmpty(),
+                    "ifscCode" to master.ifscCode.orEmpty(),
+                    "voterCard" to master.voterCard.orEmpty(),
+                    "drivingLicence" to master.drivingLicence.orEmpty(),
+                    "dob" to master.dob.orEmpty()
+                )
+                val summaryHtml = StaffDocsHelper.buildComparisonHtml(
+                    info = info,
+                    empName = master.name,
+                    folderUrl = folder.viewUrl,
+                    summaryFileUrl = summaryItem.viewUrl,
+                    items = finalItems,
+                    masterMap = masterMap,
+                    extractedMap = kycResult?.extractedData.orEmpty(),
+                    statusMap = mergedStatus
+                )
+
                 StaffDocsResponse(
                     code = info.adkrCode,
                     employeeName = master.name,
@@ -600,10 +712,12 @@ fun Route.staffDocsRoutes(
                     skippedDuplicates = skippedDuplicates,
                     files = finalItems,
                     statusMap = mergedStatus,
+                    masterData = masterMap,
                     extractedData = kycResult?.extractedData.orEmpty(),
                     verifiedSummary = mergedStatus.values.joinToString(", "),
                     alerts = allAlerts,
-                    summaryText = summaryText
+                    summaryText = summaryText,
+                    summaryHtml = summaryHtml
                 )
             }
 
