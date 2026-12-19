@@ -19,8 +19,8 @@ import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.URI
 import java.net.HttpURLConnection
+import java.net.URI
 import java.sql.Connection
 import java.util.Base64
 import java.util.zip.ZipInputStream
@@ -70,6 +70,12 @@ data class ExtractedDocPayload(
 object KycDocumentVerifier {
 
     private val jsonParser = Json { ignoreUnknownKeys = true }
+    private val supportedGeminiMimes = setOf(
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "image/webp"
+    )
 
     private fun createOcrEngine(): Tesseract {
         return Tesseract().apply {
@@ -93,6 +99,10 @@ object KycDocumentVerifier {
             lower.endsWith(".png") -> "image/png"
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
             lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".docx") -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            lower.endsWith(".doc") -> "application/msword"
+            lower.endsWith(".txt") -> "text/plain"
+            lower.endsWith(".csv") -> "text/csv"
             else -> "application/octet-stream"
         }
     }
@@ -113,13 +123,84 @@ object KycDocumentVerifier {
         return resized
     }
 
+    private fun readZipEntryBounded(
+        zis: ZipInputStream,
+        maxBytesAllowed: Long,
+        limitLabel: String
+    ): ByteArray {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var readTotal = 0L
+        while (true) {
+            val n = zis.read(buffer)
+            if (n == -1) break
+            readTotal += n
+            if (readTotal > maxBytesAllowed) {
+                throw RuntimeException(limitLabel)
+            }
+            out.write(buffer, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun extractTextFromDocx(bytes: ByteArray): String {
+        val maxXmlBytes = 10L * 1024 * 1024 // 10 MB per XML part
+        val xmlParts = mutableListOf<Pair<String, String>>()
+
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val entryName = entry.name.replace('\\', '/')
+                val isTextPart = !entry.isDirectory && (
+                    entryName.equals("word/document.xml", ignoreCase = true) ||
+                        Regex("^word/(?:header|footer)\\d*\\.xml$", RegexOption.IGNORE_CASE).matches(entryName)
+                    )
+                if (isTextPart) {
+                    val xmlBytes = readZipEntryBounded(
+                        zis,
+                        maxXmlBytes,
+                        "DOCX XML exceeded maximum limit of 10 MB"
+                    )
+                    val plain = xmlBytes.toString(Charsets.UTF_8)
+                        .replace(Regex("</w:p>|</w:tr>"), "\n")
+                        .replace(Regex("<w:tab[^>]*/?>"), "\t")
+                        .replace(Regex("<w:br[^>]*/?>"), "\n")
+                        .replace(Regex("<[^>]+>"), " ")
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replace(Regex("[ \\t]+"), " ")
+                        .trim()
+                    if (plain.isNotBlank()) {
+                        xmlParts.add(entryName.lowercase() to plain)
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+
+        val ordered = xmlParts.sortedBy { (name, _) ->
+            when {
+                name.contains("header") -> 0
+                name == "word/document.xml" -> 1
+                else -> 2
+            }
+        }
+        return ordered.joinToString("\n") { it.second }.trim()
+    }
+
     /**
-     * Unzips .zip archives recursively (max depth 2, max 25 MB uncompressed) and runs Pass 1.
+     * Unzips .zip archives recursively (max depth 2, max 25 MB uncompressed leaf bytes, max 100 files)
+     * and runs Pass 1 extraction/OCR.
      */
     fun extractFilesAndTextPass1(rawFiles: List<Pair<String, ByteArray>>): List<ExtractedDocPayload> {
         val flattenedFiles = mutableListOf<Pair<String, ByteArray>>()
         var totalUncompressedBytes = 0L
         val maxBytes = 25L * 1024 * 1024 // 25 MB
+        val maxFileCount = 100
 
         fun collect(fileName: String, bytes: ByteArray, depth: Int) {
             if (depth > 2) return
@@ -128,19 +209,22 @@ object KycDocumentVerifier {
                 ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
-                        val entryName = entry.name.substringAfterLast('/').trim()
+                        val normalizedEntry = entry.name.replace('\\', '/')
+                        val entryName = normalizedEntry.substringAfterLast('/').trim()
                         if (!entry.isDirectory &&
                             entryName.isNotBlank() &&
-                            !entry.name.contains("__MACOSX/") &&
+                            !normalizedEntry.contains("__MACOSX/") &&
                             !entryName.startsWith("._")
                         ) {
-                            val out = ByteArrayOutputStream()
-                            zis.copyTo(out)
-                            val entryBytes = out.toByteArray()
-                            totalUncompressedBytes += entryBytes.size
-                            if (totalUncompressedBytes > maxBytes) {
+                            val remaining = maxBytes - totalUncompressedBytes
+                            if (remaining <= 0L) {
                                 throw RuntimeException("ZIP extraction exceeded maximum uncompressed limit of 25 MB")
                             }
+                            val entryBytes = readZipEntryBounded(
+                                zis,
+                                remaining,
+                                "ZIP extraction exceeded maximum uncompressed limit of 25 MB"
+                            )
                             collect(entryName, entryBytes, depth + 1)
                         }
                         zis.closeEntry()
@@ -148,19 +232,18 @@ object KycDocumentVerifier {
                     }
                 }
             } else {
+                if (flattenedFiles.size >= maxFileCount) {
+                    throw RuntimeException("Upload exceeded maximum limit of $maxFileCount files")
+                }
                 totalUncompressedBytes += bytes.size
                 if (totalUncompressedBytes > maxBytes) {
-                    throw RuntimeException("ZIP extraction exceeded maximum uncompressed limit of 25 MB")
+                    throw RuntimeException("Upload exceeded maximum uncompressed limit of 25 MB")
                 }
                 flattenedFiles.add(fileName to bytes)
             }
         }
 
         for ((name, bytes) in rawFiles) {
-            totalUncompressedBytes += bytes.size
-            if (totalUncompressedBytes > maxBytes) {
-                throw RuntimeException("Upload exceeded maximum uncompressed limit of 25 MB")
-            }
             collect(name, bytes, 0)
         }
 
@@ -185,6 +268,18 @@ object KycDocumentVerifier {
                             val processedImg = resizeImageIfNeeded(img, 1600)
                             ocr.doOCR(processedImg)
                         } else ""
+                    }
+                    lower.endsWith(".webp") -> {
+                        engine = "WebP"
+                        "" // Pass 2 Gemini Flash OCR handles WebP reliably
+                    }
+                    lower.endsWith(".docx") -> {
+                        engine = "DOCX-XML"
+                        extractTextFromDocx(bytes)
+                    }
+                    lower.endsWith(".doc") -> {
+                        engine = "Legacy-DOC"
+                        ""
                     }
                     lower.endsWith(".txt") || lower.endsWith(".csv") -> {
                         engine = "PlainText"
@@ -231,12 +326,12 @@ object KycDocumentVerifier {
     }
 
     /**
-     * Pass 2 Fallback: Calls Gemini 3.5 Flash-Lite API on blurry/unreadable scans or unmatched KYC docs.
+     * Pass 2 Fallback: Calls Gemini Flash API on blurry/unreadable scans, WebP images, or unmatched KYC docs.
      */
     private fun extractWithGeminiFlashFallback(doc: ExtractedDocPayload): String {
         val apiKey = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
         if (apiKey.isBlank()) return ""
-        if (doc.mimeType == "application/octet-stream" || doc.rawBytes.size > 15 * 1024 * 1024) return ""
+        if (doc.mimeType !in supportedGeminiMimes || doc.rawBytes.size > 15 * 1024 * 1024) return ""
 
         val modelId = System.getenv("GEMINI_OCR_MODEL")?.trim().takeIf { !it.isNullOrBlank() }
             ?: "gemini-3.5-flash-lite"
@@ -311,10 +406,41 @@ object KycDocumentVerifier {
         }
     }
 
+    private fun resolveCodeColumn(conn: Connection): String {
+        val colMap = mutableMapOf<String, String>()
+        conn.createStatement().use { stmt ->
+            stmt.executeQuery("PRAGMA table_info(MasterData);").use { rs ->
+                while (rs.next()) {
+                    val colName = try {
+                        rs.getString("name")
+                    } catch (_: Exception) {
+                        rs.getString(2)
+                    }?.trim().orEmpty()
+                    if (colName.isNotEmpty()) {
+                        colMap[colName.lowercase()] = colName
+                    }
+                }
+            }
+        }
+        return colMap["code_2"] ?: colMap["a3"] ?: "Code_2"
+    }
+
+    private fun cleanIfsc(raw: String): String {
+        val upper = raw.uppercase()
+        val ifscMatch = Regex("[A-Z]{4}0[A-Z0-9]{6}").find(upper)
+        return ifscMatch?.value ?: upper.replace(Regex("[^A-Z0-9]"), "").take(11)
+    }
+
+    private fun cleanFormValue(raw: String?): String {
+        val v = raw?.trim().orEmpty()
+        return if (v.isBlank() || v == "-" || v.equals("null", true) || v.equals("n/a", true)) "" else v
+    }
+
     fun fetchMasterRecord(conn: Connection, empCode: String): KycMasterRecord? {
+        val codeCol = resolveCodeColumn(conn)
         val sql = """
             SELECT * FROM MasterData
-            WHERE UPPER(TRIM(a3)) = UPPER(TRIM(?))
+            WHERE UPPER(TRIM("$codeCol")) = UPPER(TRIM(?))
             LIMIT 1
         """.trimIndent()
 
@@ -333,33 +459,88 @@ object KycDocumentVerifier {
                     return ""
                 }
 
-                val rawIfsc = getCol("a22", "ifsc_code_bank_branch_name_21").uppercase()
-                val ifscMatch = Regex("[A-Z]{4}0[A-Z0-9]{6}").find(rawIfsc)
-                val cleanIfsc = ifscMatch?.value ?: rawIfsc.replace(Regex("[^A-Z0-9]"), "").take(11)
-
                 return KycMasterRecord(
-                    code = getCol("a3", "Code_2").uppercase(),
-                    name = getCol("a4", "employee_name_3"),
-                    dob = getCol("a7", "dob_6"),
-                    fathersName = getCol("a5", "fathers_name_4"),
-                    aadhaar = getCol("a17", "aadhar_card_no_16").replace(Regex("\\D"), ""),
-                    pan = getCol("a18", "pan_card_no_17").uppercase().replace(Regex("[^A-Z0-9]"), ""),
-                    drivingLicence = getCol("a19", "driving_18").uppercase().replace(Regex("[^A-Z0-9]"), ""),
-                    accountNo = getCol("a21", "bank_account_number_20").replace(Regex("\\D"), ""),
-                    ifsc = cleanIfsc
+                    code = getCol("Code_2", "a3").uppercase(),
+                    name = getCol("employee_name_3", "a4"),
+                    dob = getCol("dob_6", "a7"),
+                    fathersName = getCol("fathers_name_4", "a5"),
+                    aadhaar = getCol("aadhar_card_no_16", "a17").replace(Regex("\\D"), ""),
+                    pan = getCol("pan_card_no_17", "a18").uppercase().replace(Regex("[^A-Z0-9]"), ""),
+                    drivingLicence = getCol("driving_18", "a19").uppercase().replace(Regex("[^A-Z0-9]"), ""),
+                    accountNo = getCol("bank_account_number_20", "a21").replace(Regex("\\D"), ""),
+                    ifsc = cleanIfsc(getCol("ifsc_code_bank_branch_name_21", "a22"))
                 )
             }
         }
     }
 
+    fun mergeMasterWithFormFallback(
+        dbMaster: KycMasterRecord?,
+        empCode: String,
+        formFields: Map<String, String>
+    ): KycMasterRecord? {
+        fun f(vararg keys: String): String {
+            for (k in keys) {
+                val v = cleanFormValue(formFields[k.lowercase()])
+                if (v.isNotEmpty()) return v
+            }
+            return ""
+        }
+
+        val formName = f("empName", "employeeName", "name")
+        val formDob = f("dob", "dateOfBirth")
+        val formFathers = f("fathersName", "fatherName")
+        val formAadhaar = f("aadhaar", "aadhar", "uid").replace(Regex("\\D"), "")
+        val formPan = f("pan", "panNo").uppercase().replace(Regex("[^A-Z0-9]"), "")
+        val formDl = f("drivingLicence", "dl", "driving").uppercase().replace(Regex("[^A-Z0-9]"), "")
+        val formAccount = f("accountNo", "accountNumber").replace(Regex("\\D"), "")
+        val formIfsc = cleanIfsc(f("ifsc", "ifscCode"))
+
+        if (dbMaster != null) {
+            return dbMaster.copy(
+                code = dbMaster.code.ifBlank { empCode.uppercase() },
+                name = dbMaster.name.ifBlank { formName },
+                dob = dbMaster.dob.ifBlank { formDob },
+                fathersName = dbMaster.fathersName.ifBlank { formFathers },
+                aadhaar = dbMaster.aadhaar.ifBlank { formAadhaar },
+                pan = dbMaster.pan.ifBlank { formPan },
+                drivingLicence = dbMaster.drivingLicence.ifBlank { formDl },
+                accountNo = dbMaster.accountNo.ifBlank { formAccount },
+                ifsc = dbMaster.ifsc.ifBlank { formIfsc }
+            )
+        }
+
+        val hasFallbackData = formName.isNotBlank() ||
+            formPan.isNotBlank() ||
+            formAadhaar.isNotBlank() ||
+            formAccount.isNotBlank() ||
+            formIfsc.isNotBlank() ||
+            formDl.isNotBlank()
+
+        if (!hasFallbackData) return null
+
+        return KycMasterRecord(
+            code = empCode.uppercase(),
+            name = formName,
+            dob = formDob,
+            fathersName = formFathers,
+            aadhaar = formAadhaar,
+            pan = formPan,
+            drivingLicence = formDl,
+            accountNo = formAccount,
+            ifsc = formIfsc
+        )
+    }
+
     /**
-     * Runs verification on Pass 1 OCR; automatically invokes Gemini Flash fallback on weak/unmatched files.
+     * Runs verification on Pass 1 OCR; automatically invokes Gemini Flash fallback on weak/unmatched supported files.
      */
     fun verifyDocumentsWithFallback(
         master: KycMasterRecord,
-        docs: List<ExtractedDocPayload>
+        docs: List<ExtractedDocPayload>,
+        extraAlerts: List<String> = emptyList()
     ): KycVerificationResponse {
-        val initialResult = evaluateVerification(master, docs)
+        val initialResult = evaluateVerification(master, docs, extraAlerts)
 
         val coreMissing = initialResult.statusMap["pan"]?.contains("missing") == true ||
             initialResult.statusMap["aadhaar"]?.contains("missing") == true ||
@@ -369,6 +550,7 @@ object KycDocumentVerifier {
         var anyFallbackTriggered = false
 
         docs.forEachIndexed { idx, doc ->
+            if (doc.mimeType !in supportedGeminiMimes) return@forEachIndexed
             val detail = initialResult.filesProcessed.getOrNull(idx)
             val needsFallback = (detail?.unreadableScan == true) ||
                 (coreMissing && detail?.matchedCategories?.isEmpty() == true)
@@ -384,7 +566,7 @@ object KycDocumentVerifier {
         }
 
         return if (anyFallbackTriggered) {
-            evaluateVerification(master, docs)
+            evaluateVerification(master, docs, extraAlerts)
         } else {
             initialResult
         }
@@ -392,7 +574,8 @@ object KycDocumentVerifier {
 
     private fun evaluateVerification(
         master: KycMasterRecord,
-        extractedDocs: List<ExtractedDocPayload>
+        extractedDocs: List<ExtractedDocPayload>,
+        extraAlerts: List<String> = emptyList()
     ): KycVerificationResponse {
         var panOk = false
         var aadhaarOk = false
@@ -410,7 +593,7 @@ object KycDocumentVerifier {
         var extractedIfsc = ""
         var extractedAccount = ""
 
-        val alerts = mutableListOf<String>()
+        val alerts = extraAlerts.toMutableList()
         val fileDetails = mutableListOf<FileOcrDetail>()
 
         val ignoreTitles = setOf("mr", "mrs", "ms", "miss", "shri", "smt", "kumari", "late", "dr")
@@ -419,20 +602,32 @@ object KycDocumentVerifier {
             .split(Regex("\\s+"))
             .filter { it.length >= 3 && it !in ignoreTitles }
 
+        val excludeAccPrefix = Regex(
+            "(?:mobile|phone|contact|tel|fax|micr|cif|customer\\s*id|aadhaa?r|uid|enrol+ment|vid|pin)[\\s:\\.\\-]*$",
+            RegexOption.IGNORE_CASE
+        )
+
         for (doc in extractedDocs) {
             val fileName = doc.fileName
             val rawText = doc.extractedText
             val cleanFile = fileName.lowercase()
+            val isLegacyDoc = cleanFile.endsWith(".doc")
             val strippedLen = rawText.replace(Regex("\\s+"), "").length
-            val unreadable = strippedLen < 25 && !fileName.lowercase().endsWith(".webp")
+            val unreadable = !isLegacyDoc && strippedLen < 25
             val matchedInThisFile = mutableListOf<String>()
 
-            if (unreadable) {
+            if (isLegacyDoc) {
+                alerts.add("\"$fileName\": Legacy .doc format unsupported — please upload PDF or DOCX")
+            } else if (unreadable) {
                 alerts.add("\"$fileName\": Blurry or unreadable scan (low OCR text)")
             }
 
-            val pages = rawText.split('\u000C')
-            for (pageText in pages) {
+            val nonBlankPages = rawText.split('\u000C').filter { it.isNotBlank() }
+            val isSinglePageDoc = nonBlankPages.size <= 1
+            val isBiodataByFile = Regex("\\b(?:bio[\\s\\-]?data|resume|cv)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(cleanFile)
+
+            for (pageText in nonBlankPages) {
                 val combined = "$cleanFile\n$pageText"
                 val upperNorm = combined.uppercase().replace(Regex("[^A-Z0-9]"), "")
                 val lowerPage = pageText.lowercase()
@@ -441,7 +636,14 @@ object KycDocumentVerifier {
                     "\\b(?:bio[\\s\\-]?data|curriculum\\s+vitae|resume|career\\s+objective|educational\\s+qualification|academic\\s+qualification|work\\s+experience|hobbies|languages\\s+known|marital\\s+status|declaration)\\b",
                     RegexOption.IGNORE_CASE
                 ).findAll(pageText).count()
-                val isBiodataPage = biodataHits >= 2 || Regex("\\b(?:bio[\\s\\-]?data|resume|cv)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanFile)
+
+                val hasStrongKycHeader = Regex(
+                    "\\b(?:income\\s+tax\\s+department|permanent\\s+account\\s+number|uidai|unique\\s+identification|mera\\s+aadhaar|passbook|cancelled\\s+cheque|driving\\s+licen[cs]e|election\\s+commission\\s+of\\s+india)\\b",
+                    RegexOption.IGNORE_CASE
+                ).containsMatchIn(pageText)
+
+                val isBiodataPage = (biodataHits >= 2 && !hasStrongKycHeader) ||
+                    (isBiodataByFile && isSinglePageDoc && !hasStrongKycHeader)
 
                 val matchedNameCount = nameTokens.count { token ->
                     Regex("\\b${Regex.escape(token)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(lowerPage)
@@ -457,9 +659,12 @@ object KycDocumentVerifier {
 
                 if (!isBiodataPage) {
                     if (extractedPan.isBlank()) {
-                        val panMatcher = Regex("\\b([A-Z]{5}[0-9]{4}[A-Z])\\b").find(pageText)
+                        val panMatcher = Regex(
+                            "\\b([A-Z]{3}[PCHFATBLJG][A-Z](?!0000)[0-9]{4}[A-Z])\\b",
+                            RegexOption.IGNORE_CASE
+                        ).find(pageText)
                         if (panMatcher != null) {
-                            extractedPan = panMatcher.groupValues[1]
+                            extractedPan = panMatcher.groupValues[1].uppercase()
                         }
                     }
 
@@ -475,18 +680,37 @@ object KycDocumentVerifier {
                     }
 
                     if (extractedIfsc.isBlank()) {
-                        val ifscMatcher = Regex("\\b([A-Z]{4}0[A-Z0-9]{6})\\b").find(pageText)
+                        val ifscMatcher = Regex("\\b([A-Z]{4}0[A-Z0-9]{6})\\b", RegexOption.IGNORE_CASE).find(pageText)
                         if (ifscMatcher != null) {
-                            extractedIfsc = ifscMatcher.groupValues[1]
+                            extractedIfsc = ifscMatcher.groupValues[1].uppercase()
                         }
                     }
 
                     if (extractedAccount.isBlank()) {
-                        val hasBankMarker = Regex("\\b(?:passbook|cancelled\\s+cheque|cheque|account\\s+statement|cif|micr|ifsc|savings|current\\s+account|branch\\s+code|customer\\s+id|bank|a/c|account\\s+no)\\b", RegexOption.IGNORE_CASE).containsMatchIn(pageText)
-                        if (hasBankMarker) {
-                            val accMatcher = Regex("\\b([0-9]{9,18})\\b").find(pageText)
-                            if (accMatcher != null) {
-                                extractedAccount = accMatcher.groupValues[1]
+                        val labeledAcc = Regex(
+                            "(?:account\\s*(?:no\\.?|number|#)?|a\\s*/\\s*c\\s*(?:no\\.?|number)?|acct\\s*(?:no\\.?)?)[\\s:\\.\\-]*([0-9]{9,18})\\b",
+                            RegexOption.IGNORE_CASE
+                        ).find(pageText)
+                        if (labeledAcc != null) {
+                            val cand = labeledAcc.groupValues[1]
+                            if (cand != master.aadhaar) {
+                                extractedAccount = cand
+                            }
+                        } else {
+                            val hasBankMarker = Regex(
+                                "\\b(?:passbook|cancelled\\s+cheque|cheque|account\\s+statement|cif|micr|ifsc|savings|current\\s+account|branch\\s+code|customer\\s+id|bank|a/c|account\\s+no)\\b",
+                                RegexOption.IGNORE_CASE
+                            ).containsMatchIn(pageText)
+                            if (hasBankMarker) {
+                                for (m in Regex("\\b([0-9]{9,18})\\b").findAll(pageText)) {
+                                    val cand = m.groupValues[1]
+                                    if (cand == master.aadhaar) continue
+                                    val startCtx = maxOf(0, m.range.first - 25)
+                                    val before = pageText.substring(startCtx, m.range.first)
+                                    if (excludeAccPrefix.containsMatchIn(before)) continue
+                                    extractedAccount = cand
+                                    break
+                                }
                             }
                         }
                     }
@@ -620,45 +844,66 @@ object KycDocumentVerifier {
 fun Route.kycVerificationRoutes(dbConnectionProvider: () -> Connection) {
     post("/api/turso/verify-kyc") {
         var empCode = call.request.queryParameters["code"].orEmpty().trim().uppercase()
+        val formFields = mutableMapOf<String, String>()
         val uploadedFiles = mutableListOf<Pair<String, ByteArray>>()
 
         try {
             val multipart = call.receiveMultipart()
             multipart.forEachPart { part ->
-                when (part) {
-                    is PartData.FormItem -> {
-                        if (part.name.equals("code", ignoreCase = true) ||
-                            part.name.equals("empCode", ignoreCase = true)
-                        ) {
-                            empCode = part.value.trim().uppercase()
+                try {
+                    when (part) {
+                        is PartData.FormItem -> {
+                            val key = part.name?.trim()?.lowercase().orEmpty()
+                            val value = part.value.trim()
+                            if (key.isNotEmpty() && value.isNotEmpty()) {
+                                formFields[key] = value
+                                if (key == "code" || key == "empcode") {
+                                    empCode = value.uppercase()
+                                }
+                            }
                         }
-                    }
-                    is PartData.FileItem -> {
-                        val fileName = part.originalFileName ?: "upload.bin"
-                        val bytes = part.streamProvider().readBytes()
-                        if (bytes.isNotEmpty()) {
-                            uploadedFiles.add(fileName to bytes)
+                        is PartData.FileItem -> {
+                            val fileName = part.originalFileName ?: "upload.bin"
+                            val bytes = part.streamProvider().readBytes()
+                            if (bytes.isNotEmpty()) {
+                                uploadedFiles.add(fileName to bytes)
+                            }
                         }
+                        else -> {}
                     }
-                    else -> {}
+                } finally {
+                    part.dispose()
                 }
-                part.dispose()
             }
 
             if (empCode.isBlank()) {
                 return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing employee code (e.g., ADKR2092)"))
             }
             if (uploadedFiles.isEmpty()) {
-                return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "No files uploaded (attach image, PDF, or ZIP)"))
+                return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "No files uploaded (attach image, PDF, DOCX, or ZIP)"))
             }
 
             val verificationResult = withContext(Dispatchers.IO) {
-                val master = dbConnectionProvider().use { conn ->
-                    KycDocumentVerifier.fetchMasterRecord(conn, empCode)
-                } ?: throw IllegalArgumentException("Employee $empCode not found in MasterData")
+                val extraAlerts = mutableListOf<String>()
+                val dbMaster = try {
+                    dbConnectionProvider().use { conn ->
+                        KycDocumentVerifier.fetchMasterRecord(conn, empCode)
+                    }
+                } catch (dbErr: Exception) {
+                    val fallbackCheck = KycDocumentVerifier.mergeMasterWithFormFallback(null, empCode, formFields)
+                    if (fallbackCheck != null) {
+                        extraAlerts.add("MasterData lookup warning (verified using submitted form data): ${dbErr.message}")
+                        null
+                    } else {
+                        throw dbErr
+                    }
+                }
+
+                val master = KycDocumentVerifier.mergeMasterWithFormFallback(dbMaster, empCode, formFields)
+                    ?: throw IllegalArgumentException("Employee $empCode not found in MasterData and no fallback KYC form data supplied")
 
                 val pass1Docs = KycDocumentVerifier.extractFilesAndTextPass1(uploadedFiles)
-                KycDocumentVerifier.verifyDocumentsWithFallback(master, pass1Docs)
+                KycDocumentVerifier.verifyDocumentsWithFallback(master, pass1Docs, extraAlerts)
             }
 
             call.respond(HttpStatusCode.OK, verificationResult)
