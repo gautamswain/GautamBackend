@@ -367,37 +367,54 @@ fun Route.staffDocsRoutes(
         var rawUploadTotal = 0L
 
         try {
-            val multipart = call.receiveMultipart()
-            multipart.forEachPart { part ->
-                try {
-                    when (part) {
-                        is PartData.FormItem -> {
-                            val key = part.name?.trim()?.lowercase().orEmpty()
-                            val value = part.value.trim()
-                            if (key.isNotEmpty() && value.isNotEmpty()) {
-                                formFields[key] = value
-                                when (key) {
-                                    "code", "empcode" -> rawCode = value
-                                    "source" -> source = value.uppercase()
-                                    "recheckall" -> recheckAll = value.equals("true", ignoreCase = true)
+            val contentType = call.request.contentType()
+            if (contentType.match(ContentType.MultiPart.Any)) {
+                val multipart = call.receiveMultipart()
+                multipart.forEachPart { part ->
+                    try {
+                        when (part) {
+                            is PartData.FormItem -> {
+                                val key = part.name?.trim()?.lowercase().orEmpty()
+                                val value = part.value.trim()
+                                if (key.isNotEmpty() && value.isNotEmpty()) {
+                                    formFields[key] = value
+                                    when (key) {
+                                        "code", "empcode" -> rawCode = value
+                                        "source" -> source = value.uppercase()
+                                        "recheckall" -> recheckAll = value.equals("true", ignoreCase = true)
+                                    }
                                 }
                             }
-                        }
-                        is PartData.FileItem -> {
-                            val fileName = part.originalFileName ?: "upload.bin"
-                            val bytes = part.streamProvider().readBytes()
-                            if (bytes.isNotEmpty()) {
-                                rawUploadTotal += bytes.size
-                                if (rawUploadTotal > StaffDocsHelper.MAX_BATCH_BYTES) {
-                                    throw IllegalStateException("Upload exceeded maximum limit of 25 MB")
+                            is PartData.FileItem -> {
+                                val fileName = part.originalFileName ?: "upload.bin"
+                                val bytes = part.streamProvider().readBytes()
+                                if (bytes.isNotEmpty()) {
+                                    rawUploadTotal += bytes.size
+                                    if (rawUploadTotal > StaffDocsHelper.MAX_BATCH_BYTES) {
+                                        throw IllegalStateException("Upload exceeded maximum limit of 25 MB")
+                                    }
+                                    uploadedFiles.add(fileName to bytes)
                                 }
-                                uploadedFiles.add(fileName to bytes)
                             }
+                            else -> {}
                         }
-                        else -> {}
+                    } finally {
+                        part.dispose()
                     }
-                } finally {
-                    part.dispose()
+                }
+            } else if (contentType.match(ContentType.Application.FormUrlEncoded)) {
+                val params = call.receiveParameters()
+                params.forEach { key, values ->
+                    val k = key.trim().lowercase()
+                    val v = values.firstOrNull()?.trim().orEmpty()
+                    if (k.isNotEmpty() && v.isNotEmpty()) {
+                        formFields[k] = v
+                        when (k) {
+                            "code", "empcode" -> rawCode = v
+                            "source" -> source = v.uppercase()
+                            "recheckall" -> recheckAll = v.equals("true", ignoreCase = true)
+                        }
+                    }
                 }
             }
 
