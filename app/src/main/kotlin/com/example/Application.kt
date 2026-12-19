@@ -94,6 +94,15 @@ fun Application.module() {
 
     configureRouting()
 
+
+routing {
+        staffDocsRoutes(
+            dbConnectionProvider = { TursoDatabaseService.getConnection() ?: throw IllegalStateException("DB connection failed") },
+            driveService = driveService
+        )
+    }
+
+
     routing {
         // HTML ପେଜ୍ ସିଧାସଳଖ ସର୍ଭରରୁ ଲୋଡ୍ ହେବ
         get("/") {
@@ -104,6 +113,9 @@ fun Application.module() {
                 call.respondText("IndexReport.html not found on server directory.")
             }
         }
+
+
+
 
         // MCP Server Route with API Key Authentication and Tools
         route("/mcp") {
