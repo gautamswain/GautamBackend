@@ -287,8 +287,8 @@ object KycDocumentVerifier {
                     }
                     else -> ""
                 }
-            } catch (e: Exception) {
-                println("Pass 1 OCR warning for $fileName: ${e.message}")
+            } catch (t: Throwable) {
+                println("Pass 1 OCR warning for $fileName: ${t.message}")
                 ""
             }
 
@@ -316,10 +316,19 @@ object KycDocumentVerifier {
 
             val renderer = PDFRenderer(doc)
             val sb = StringBuilder()
-            val maxPages = minOf(doc.numberOfPages, 6)
+            val maxPages = minOf(doc.numberOfPages, 8)
             for (pageIdx in 0 until maxPages) {
-                val pageImage = renderer.renderImageWithDPI(pageIdx, 200f, ImageType.GRAY)
-                sb.append(ocr.doOCR(pageImage)).append("\n\u000C\n")
+                var pageImage: java.awt.image.BufferedImage? = null
+                try {
+                    // 200f ବଦଳରେ 120f DPI -> RAM ପ୍ରାୟ 3 ଗୁଣ କମ୍ ଲାଗିବ
+                    pageImage = renderer.renderImageWithDPI(pageIdx, 120f, ImageType.GRAY)
+                    sb.append(ocr.doOCR(pageImage)).append("\n\u000C\n")
+                } catch (t: Throwable) {
+                    // କୌଣସି ପେଜ୍ ରେ OutOfMemoryError / ICC crash ହେଲେ 500 ନଦେଇ skip କରିବ (Gemini Flash ସମ୍ଭାଳି ନେବ)
+                    System.err.println("PDFBox skipped page ${pageIdx + 1}: ${t::class.simpleName}")
+                } finally {
+                    pageImage?.flush()
+                }
             }
             return sb.toString() to "Tesseract-PDF"
         }
