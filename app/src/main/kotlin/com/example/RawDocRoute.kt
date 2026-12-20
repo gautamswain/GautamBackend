@@ -57,12 +57,22 @@ interface RawDocDriveBridge {
 }
 
 /**
- * Searches Turso MasterData using exact identifiers first (PAN, Bank Account, ADKR code).
+ * Extracts a 12-digit Aadhaar number from OCR text (spaces/hyphens stripped).
+ */
+private fun extractAadhaar(text: String): String {
+    val regex = Regex("""\b[2-9]\d{3}[\s\-]?\d{4}[\s\-]?\d{4}\b""")
+    val match = regex.find(text) ?: return ""
+    return match.value.replace(Regex("""\D"""), "")
+}
+
+/**
+ * Searches Turso MasterData using exact identifiers first (PAN, Bank Account, ADKR code, Aadhaar).
  */
 private fun findMasterMatchesByExtractedData(
     conn: Connection,
     pan: String,
     accountNo: String,
+    aadhaar: String,
     rawText: String
 ): List<KycMasterRecord> {
     val matches = mutableListOf<KycMasterRecord>()
@@ -121,6 +131,14 @@ private fun findMasterMatchesByExtractedData(
         }
     }
 
+    // Priority 4: Exact 12-digit Aadhaar match (Prativa.jpg ଭଳି କେବଳ Aadhaar ଥିବା ଫାଇଲ୍ ପାଇଁ)
+    if (matches.isEmpty() && aadhaar.length == 12) {
+        queryOne(
+            """SELECT * FROM MasterData WHERE REPLACE(REPLACE(COALESCE(aadhar_card_no_16, ''), ' ', ''), '-', '') = ? LIMIT 1""",
+            aadhaar
+        )?.let { matches.add(it) }
+    }
+
     return matches.distinctBy { it.code }
 }
 
@@ -156,6 +174,11 @@ private fun classifyMatchAndFileDocument(
     val extractedPan = initialScan.extractedData["pan"].orEmpty()
     val extractedAcc = initialScan.extractedData["accountNumber"].orEmpty()
     val combinedText = docs.joinToString("\n") { it.extractedText }
+    val extractedAadhaar = initialScan.extractedData["aadhaar"]
+        ?.replace(Regex("\\D"), "")
+        ?.takeIf { it.length == 12 }
+        ?: extractAadhaar(combinedText)
+
     val detectedCategories = initialScan.filesProcessed
         .flatMap { it.matchedCategories }
         .distinct()
@@ -164,7 +187,7 @@ private fun classifyMatchAndFileDocument(
 
     // 3. Match against Turso MasterData
     val matches = dbConnectionProvider().use { conn ->
-        findMasterMatchesByExtractedData(conn, extractedPan, extractedAcc, combinedText)
+        findMasterMatchesByExtractedData(conn, extractedPan, extractedAcc, extractedAadhaar, combinedText)
     }
 
     return when {
@@ -172,7 +195,7 @@ private fun classifyMatchAndFileDocument(
             status = "UNMATCHED",
             savedFileId = fileId,
             docType = detectedCategories,
-            summaryNote = "Saved in rawdocument (ID: $fileId). No MasterData match (PAN='$extractedPan', Acc='$extractedAcc')"
+            summaryNote = "Saved in rawdocument (ID: $fileId). No MasterData match (PAN='$extractedPan', Acc='$extractedAcc', AadhaarDetected=${extractedAadhaar.length == 12})"
         )
 
         matches.size > 1 -> RawDocProcessResponse(

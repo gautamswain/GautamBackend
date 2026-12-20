@@ -48,10 +48,12 @@ private const val DEFAULT_COLOR_PALETTE =
     "0xFFD8BFD8-0xFFE6E6FA-0xFF332F21-0xFFFBFAE2-0xFF80D8FF-0xFF000080-0xFF000080-0xFF8BC34A-0xFF80D8FF-0xFF000080-0xFF000080"
 
 fun main() {
+    System.setProperty("sun.java2d.cmm", "sun.java2d.cmm.kcms.KcmsServiceProvider")
+    System.setProperty("org.apache.pdfbox.rendering.UsePureJavaCMYKConversion", "true")
+
     val port = System.getenv("PORT")?.toIntOrNull() ?: 8080
     embeddedServer(Netty, port = port, host = "0.0.0.0", module = Application::module).start(wait = true)
 }
-
 fun Application.module() {
     // 1. Turso Database Connection Initialize
     TursoDatabaseService.init()
