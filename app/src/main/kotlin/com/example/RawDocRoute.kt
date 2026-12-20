@@ -87,7 +87,8 @@ private fun extractAadhaar(text: String): String {
 }
 
 /**
- * Searches Turso MasterData using exact identifiers first (PAN, Bank Account, ADKR code, Aadhaar).
+ * Searches Turso MasterData using exact identifiers first (PAN, Bank Account, ADKR code, Aadhaar),
+ * stripping Excel text formatting characters (=, ", spaces, hyphens).
  */
 private fun findMasterMatchesByExtractedData(
     conn: Connection,
@@ -114,7 +115,7 @@ private fun findMasterMatchesByExtractedData(
                     return ""
                 }
                 return KycMasterRecord(
-                    code = col("Code_2", "a3").uppercase(),
+                    code = col("code_2", "Code_2", "a3").uppercase(),
                     name = col("employee_name_3", "a4"),
                     dob = col("dob_6", "a7"),
                     fathersName = col("fathers_name_4", "a5"),
@@ -128,18 +129,22 @@ private fun findMasterMatchesByExtractedData(
         }
     }
 
-    // Priority 1: Exact PAN match
+    // Priority 1: Exact PAN match (strips spaces, hyphens, =, and quotes)
     if (pan.length == 10) {
         queryOne(
-            """SELECT * FROM MasterData WHERE UPPER(TRIM(COALESCE(pan_card_no_17, ''))) = UPPER(TRIM(?)) LIMIT 1""",
+            """SELECT * FROM MasterData 
+               WHERE UPPER(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(pan_card_no_17, ''), ' ', ''), '-', ''), '=', ''), '"', '')) = UPPER(TRIM(?)) 
+               LIMIT 1""",
             pan
         )?.let { matches.add(it) }
     }
 
-    // Priority 2: Exact Bank Account match
+    // Priority 2: Exact Bank Account match (strips spaces, hyphens, =, and quotes)
     if (matches.isEmpty() && accountNo.length >= 9) {
         queryOne(
-            """SELECT * FROM MasterData WHERE REPLACE(COALESCE(bank_account_number_20, ''), ' ', '') = ? LIMIT 1""",
+            """SELECT * FROM MasterData 
+               WHERE REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(bank_account_number_20, ''), ' ', ''), '-', ''), '=', ''), '"', '') = ? 
+               LIMIT 1""",
             accountNo
         )?.let { matches.add(it) }
     }
@@ -152,10 +157,12 @@ private fun findMasterMatchesByExtractedData(
         }
     }
 
-    // Priority 4: Exact 12-digit Aadhaar match (Prativa.jpg ଭଳି କେବଳ Aadhaar ଥିବା ଫାଇଲ୍ ପାଇଁ)
+    // Priority 4: Exact 12-digit Aadhaar match (strips spaces, hyphens, =, and quotes)
     if (matches.isEmpty() && aadhaar.length == 12) {
         queryOne(
-            """SELECT * FROM MasterData WHERE REPLACE(REPLACE(COALESCE(aadhar_card_no_16, ''), ' ', ''), '-', '') = ? LIMIT 1""",
+            """SELECT * FROM MasterData 
+               WHERE REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(aadhar_card_no_16, ''), ' ', ''), '-', ''), '=', ''), '"', '') = ? 
+               LIMIT 1""",
             aadhaar
         )?.let { matches.add(it) }
     }
@@ -386,7 +393,7 @@ fun Route.rawDocRoutes(
             val rawBytes = Base64.getDecoder().decode(req.fileContentBase64)
             val isPdf = req.fileName.lowercase().endsWith(".pdf")
 
-            // Jadi PDF nuhe ba 500 KB ru chhota, tebe split na kari seedha ferai deba
+            // If not PDF or <= 500 KB, return as-is without splitting
             if (!isPdf || rawBytes.size <= 512 * 1024) {
                 return@post call.respond(
                     HttpStatusCode.OK,
