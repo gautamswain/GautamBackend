@@ -45,6 +45,27 @@ data class RawDocProcessResponse(
     val errorMessage: String = ""
 )
 
+@Serializable
+data class SplitPdfRequest(
+    val fileName: String,
+    val fileContentBase64: String,
+    val pagesPerChunk: Int = 2
+)
+
+@Serializable
+data class SplitPdfPart(
+    val fileName: String,
+    val fileContentBase64: String
+)
+
+@Serializable
+data class SplitPdfResponse(
+    val status: String,
+    val totalParts: Int,
+    val parts: List<SplitPdfPart>,
+    val errorMessage: String? = null
+)
+
 /**
  * Minimal Drive interface — plug in your existing Google Drive helper methods here.
  */
@@ -290,10 +311,10 @@ fun Route.rawDocRoutes(
                     driveBridge = driveBridge,
                     istFmt = istFmt
                 )
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 RawDocProcessResponse(
                     status = "ERROR",
-                    errorMessage = e.localizedMessage ?: "RawDoc processing failed"
+                    errorMessage = "${t::class.simpleName}: ${t.localizedMessage ?: "RawDoc processing failed"}"
                 )
             }
         }
@@ -333,15 +354,82 @@ fun Route.rawDocRoutes(
                     driveBridge = driveBridge,
                     istFmt = istFmt
                 )
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 RawDocProcessResponse(
                     status = "ERROR",
-                    errorMessage = e.localizedMessage ?: "RawDoc upload & processing failed"
+                    errorMessage = "${t::class.simpleName}: ${t.localizedMessage ?: "RawDoc upload & processing failed"}"
                 )
             }
         }
 
         call.respond(HttpStatusCode.OK, response)
+    }
+
+    // Endpoint 3: Lightweight PDF Splitter (no image rendering, safe for 512 MB RAM)
+    post("/api/rawdocs/split-and-save") {
+        val expectedKey = System.getenv("STAFF_DOCS_API_KEY")?.trim().orEmpty()
+        val providedKey = call.request.headers["x-api-key"]?.trim().orEmpty()
+        if (expectedKey.isNotBlank() && providedKey != expectedKey) {
+            return@post call.respond(
+                HttpStatusCode.Unauthorized,
+                SplitPdfResponse(
+                    status = "ERROR",
+                    totalParts = 0,
+                    parts = emptyList(),
+                    errorMessage = "Invalid API key"
+                )
+            )
+        }
+
+        try {
+            val req = call.receive<SplitPdfRequest>()
+            val rawBytes = Base64.getDecoder().decode(req.fileContentBase64)
+            val isPdf = req.fileName.lowercase().endsWith(".pdf")
+
+            // Jadi PDF nuhe ba 500 KB ru chhota, tebe split na kari seedha ferai deba
+            if (!isPdf || rawBytes.size <= 512 * 1024) {
+                return@post call.respond(
+                    HttpStatusCode.OK,
+                    SplitPdfResponse(
+                        status = "OK",
+                        totalParts = 1,
+                        parts = listOf(SplitPdfPart(req.fileName, req.fileContentBase64))
+                    )
+                )
+            }
+
+            val chunks = KycDocumentVerifier.splitPdfIntoChunks(
+                originalName = req.fileName,
+                pdfBytes = rawBytes,
+                pagesPerChunk = req.pagesPerChunk
+            )
+
+            val responseParts = chunks.map { (partName, partBytes) ->
+                SplitPdfPart(
+                    fileName = partName,
+                    fileContentBase64 = Base64.getEncoder().encodeToString(partBytes)
+                )
+            }
+
+            call.respond(
+                HttpStatusCode.OK,
+                SplitPdfResponse(
+                    status = "OK",
+                    totalParts = responseParts.size,
+                    parts = responseParts
+                )
+            )
+        } catch (t: Throwable) {
+            call.respond(
+                HttpStatusCode.OK,
+                SplitPdfResponse(
+                    status = "ERROR",
+                    totalParts = 0,
+                    parts = emptyList(),
+                    errorMessage = "${t::class.simpleName}: ${t.localizedMessage}"
+                )
+            )
+        }
     }
 }
 

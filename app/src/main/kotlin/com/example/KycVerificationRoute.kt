@@ -349,7 +349,7 @@ object KycDocumentVerifier {
     }
 
 
-private fun splitPdfIntoChunks(
+ fun splitPdfIntoChunks(
         originalName: String,
         pdfBytes: ByteArray,
         pagesPerChunk: Int = 2
