@@ -683,14 +683,14 @@ fun Route.staffDocsRoutes(
                 val summaryItem = driveService.upsertTextFile(folder.id, info.summaryFileName, summaryText)
 
                 val masterMap = mapOf(
-                    "aadhaar" to master.aadhaar.orEmpty(),
-                    "pan" to master.pan.orEmpty(),
-                    "accountNumber" to master.accountNumber.orEmpty(),
-                    "ifscCode" to master.ifscCode.orEmpty(),
-                    "voterCard" to master.voterCard.orEmpty(),
-                    "drivingLicence" to master.drivingLicence.orEmpty(),
-                    "dob" to master.dob.orEmpty()
-                )
+    "aadhaar" to master.aadhaar,
+    "pan" to master.pan,
+    "accountNumber" to master.accountNo,
+    "ifscCode" to master.ifsc,
+    "voterCard" to "",
+    "drivingLicence" to master.drivingLicence,
+    "dob" to master.dob
+)
                 val summaryHtml = StaffDocsHelper.buildComparisonHtml(
                     info = info,
                     empName = master.name,
