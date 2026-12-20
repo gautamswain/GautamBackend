@@ -19,7 +19,8 @@ data class RawDocProcessRequest(
     val fileId: String,
     val fileName: String,
     val rawFolderId: String,
-    val moveAndClean: Boolean = true
+    val moveAndClean: Boolean = true,
+    val overrideCode: String = "" // Optional manual MatchedCode from sheet
 )
 
 @Serializable
@@ -29,7 +30,8 @@ data class RawDocUploadRequest(
     val fileContentBase64: String,
     val rawFolderId: String,
     val sender: String = "",
-    val moveAndClean: Boolean = true
+    val moveAndClean: Boolean = true,
+    val overrideCode: String = "" // Optional manual MatchedCode
 )
 
 @Serializable
@@ -179,6 +181,7 @@ private fun classifyMatchAndFileDocument(
     fileBytes: ByteArray,
     rawFolderId: String,
     moveAndClean: Boolean,
+    overrideCode: String = "",
     dbConnectionProvider: () -> Connection,
     driveBridge: RawDocDriveBridge,
     istFmt: DateTimeFormatter
@@ -213,9 +216,13 @@ private fun classifyMatchAndFileDocument(
         .joinToString(", ")
         .ifBlank { "Document" }
 
-    // 3. Match against Turso MasterData
+    // 3. Match against Turso MasterData (manual overrideCode takes priority)
     val matches = dbConnectionProvider().use { conn ->
-        findMasterMatchesByExtractedData(conn, extractedPan, extractedAcc, extractedAadhaar, combinedText)
+        if (overrideCode.isNotBlank()) {
+            listOfNotNull(KycDocumentVerifier.fetchMasterRecord(conn, overrideCode.trim().uppercase()))
+        } else {
+            findMasterMatchesByExtractedData(conn, extractedPan, extractedAcc, extractedAadhaar, combinedText)
+        }
     }
 
     return when {
@@ -223,7 +230,11 @@ private fun classifyMatchAndFileDocument(
             status = "UNMATCHED",
             savedFileId = fileId,
             docType = detectedCategories,
-            summaryNote = "Saved in rawdocument (ID: $fileId). No MasterData match (PAN='$extractedPan', Acc='$extractedAcc', AadhaarDetected=${extractedAadhaar.length == 12})"
+            summaryNote = if (overrideCode.isNotBlank()) {
+                "Saved in rawdocument (ID: $fileId). Manual overrideCode '$overrideCode' not found in MasterData."
+            } else {
+                "Saved in rawdocument (ID: $fileId). No MasterData match (PAN='$extractedPan', Acc='$extractedAcc', AadhaarDetected=${extractedAadhaar.length == 12})"
+            }
         )
 
         matches.size > 1 -> RawDocProcessResponse(
@@ -314,6 +325,7 @@ fun Route.rawDocRoutes(
                     fileBytes = fileBytes,
                     rawFolderId = req.rawFolderId,
                     moveAndClean = req.moveAndClean,
+                    overrideCode = req.overrideCode,
                     dbConnectionProvider = dbConnectionProvider,
                     driveBridge = driveBridge,
                     istFmt = istFmt
@@ -357,6 +369,7 @@ fun Route.rawDocRoutes(
                     fileBytes = fileBytes,
                     rawFolderId = req.rawFolderId,
                     moveAndClean = req.moveAndClean,
+                    overrideCode = req.overrideCode,
                     dbConnectionProvider = dbConnectionProvider,
                     driveBridge = driveBridge,
                     istFmt = istFmt
