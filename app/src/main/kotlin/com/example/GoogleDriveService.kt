@@ -260,4 +260,24 @@ class GoogleDriveService @JvmOverloads constructor(
             uploadFile(folderId, fileName, "text/plain; charset=UTF_8", bytes)
         }
     }
+
+fun moveAndRenameFile(
+        fileId: String,
+        fromParentId: String,
+        toParentId: String,
+        newName: String
+    ): DriveItem {
+        val meta = DriveFile().apply {
+            name = newName
+        }
+        val req = getDriveService().files().update(fileId, meta)
+            .setAddParents(toParentId)
+            .setFields("id, name, mimeType, size, webViewLink, webContentLink, modifiedTime")
+
+        if (fromParentId.isNotBlank() && fromParentId != toParentId) {
+            req.setRemoveParents(fromParentId)
+        }
+
+        return req.execute().toDriveItem()
+    }
 }

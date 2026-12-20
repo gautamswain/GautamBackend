@@ -12,6 +12,7 @@ import java.sql.Connection
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Base64
 
 @Serializable
 data class RawDocProcessRequest(
@@ -22,8 +23,19 @@ data class RawDocProcessRequest(
 )
 
 @Serializable
+data class RawDocUploadRequest(
+    val fileName: String,
+    val mimeType: String = "application/octet-stream",
+    val fileContentBase64: String,
+    val rawFolderId: String,
+    val sender: String = "",
+    val moveAndClean: Boolean = true
+)
+
+@Serializable
 data class RawDocProcessResponse(
     val status: String,           // COMPLETED | UNMATCHED | NEEDS_REVIEW | ERROR
+    val savedFileId: String = "",
     val docType: String = "",
     val matchedCode: String = "",
     val matchedName: String = "",
@@ -38,14 +50,14 @@ data class RawDocProcessResponse(
  */
 interface RawDocDriveBridge {
     fun downloadFileBytes(fileId: String): ByteArray
+    fun saveFileToFolder(folderId: String, fileName: String, mimeType: String, bytes: ByteArray): String // returns new fileId
     fun getOrCreateStaffFolder(empCode: String, empName: String): Pair<String, String> // (folderId, folderUrl)
     fun moveFileToFolder(fileId: String, fromParentId: String, toParentId: String, newName: String)
     fun appendTextFile(folderId: String, fileName: String, contentToAppend: String)
 }
 
 /**
- * Searches Turso MasterData using exact identifiers first (PAN, 12-digit ID, Bank Account),
- * then falls back to Name match.
+ * Searches Turso MasterData using exact identifiers first (PAN, Bank Account, ADKR code).
  */
 private fun findMasterMatchesByExtractedData(
     conn: Connection,
@@ -112,12 +124,124 @@ private fun findMasterMatchesByExtractedData(
     return matches.distinctBy { it.code }
 }
 
+/**
+ * Shared processor used by both /api/rawdocs/process and /api/rawdocs/upload-and-process.
+ */
+private fun classifyMatchAndFileDocument(
+    fileId: String,
+    fileName: String,
+    fileBytes: ByteArray,
+    rawFolderId: String,
+    moveAndClean: Boolean,
+    dbConnectionProvider: () -> Connection,
+    driveBridge: RawDocDriveBridge,
+    istFmt: DateTimeFormatter
+): RawDocProcessResponse {
+    // 1. Reuse KycDocumentVerifier Pass 1 OCR (PDFBox / Tesseract / DOCX-XML)
+    val docs = KycDocumentVerifier.extractFilesAndTextPass1(listOf(fileName to fileBytes))
+
+    // 2. Initial identifier extraction using a dummy master so Gemini Flash fallback can run too
+    val dummyMaster = KycMasterRecord(
+        code = "RAW",
+        name = "",
+        dob = "",
+        fathersName = "",
+        aadhaar = "",
+        pan = "",
+        drivingLicence = "",
+        accountNo = "",
+        ifsc = ""
+    )
+    val initialScan = KycDocumentVerifier.verifyDocumentsWithFallback(dummyMaster, docs)
+    val extractedPan = initialScan.extractedData["pan"].orEmpty()
+    val extractedAcc = initialScan.extractedData["accountNumber"].orEmpty()
+    val combinedText = docs.joinToString("\n") { it.extractedText }
+    val detectedCategories = initialScan.filesProcessed
+        .flatMap { it.matchedCategories }
+        .distinct()
+        .joinToString(", ")
+        .ifBlank { "Document" }
+
+    // 3. Match against Turso MasterData
+    val matches = dbConnectionProvider().use { conn ->
+        findMasterMatchesByExtractedData(conn, extractedPan, extractedAcc, combinedText)
+    }
+
+    return when {
+        matches.isEmpty() -> RawDocProcessResponse(
+            status = "UNMATCHED",
+            savedFileId = fileId,
+            docType = detectedCategories,
+            summaryNote = "Saved in rawdocument (ID: $fileId). No MasterData match (PAN='$extractedPan', Acc='$extractedAcc')"
+        )
+
+        matches.size > 1 -> RawDocProcessResponse(
+            status = "NEEDS_REVIEW",
+            savedFileId = fileId,
+            docType = detectedCategories,
+            summaryNote = "Saved in rawdocument (ID: $fileId). Multiple matches: ${matches.joinToString { "${it.code} (${it.name})" }}"
+        )
+
+        else -> {
+            val emp = matches.first()
+
+            // 4. Re-run KycDocumentVerifier against the ACTUAL matched MasterData record
+            val finalKyc = KycDocumentVerifier.verifyDocumentsWithFallback(emp, docs)
+            val docTypes = finalKyc.filesProcessed
+                .flatMap { it.matchedCategories }
+                .distinct()
+                .joinToString(", ")
+                .ifBlank { detectedCategories }
+
+            // 5. Move & Clean out of rawdocument into staff folder
+            val (folderId, folderUrl) = driveBridge.getOrCreateStaffFolder(emp.code, emp.name)
+            val newFileName = "${emp.code}_$fileName"
+            if (moveAndClean) {
+                driveBridge.moveFileToFolder(
+                    fileId = fileId,
+                    fromParentId = rawFolderId,
+                    toParentId = folderId,
+                    newName = newFileName
+                )
+            }
+
+            // 6. Append KYC summary to <CODE>_Document_Summary.txt
+            val stamp = ZonedDateTime.now(ZoneId.of("Asia/Kolkata")).format(istFmt)
+            val summaryLine = buildString {
+                appendLine("[$stamp] $docTypes | File: $newFileName")
+                appendLine("  KYC Summary: ${finalKyc.verifiedSummary}")
+                if (finalKyc.alerts.isNotEmpty()) {
+                    appendLine("  Alerts: ${finalKyc.alerts.joinToString(" | ")}")
+                }
+                appendLine()
+            }
+            driveBridge.appendTextFile(
+                folderId = folderId,
+                fileName = "${emp.code}_Document_Summary.txt",
+                contentToAppend = summaryLine
+            )
+
+            RawDocProcessResponse(
+                status = "COMPLETED",
+                savedFileId = fileId,
+                docType = docTypes,
+                matchedCode = emp.code,
+                matchedName = emp.name,
+                kycResult = finalKyc.verifiedSummary,
+                targetFolderUrl = folderUrl,
+                summaryNote = "Moved to staff folder & updated ${emp.code}_Document_Summary.txt"
+            )
+        }
+    }
+}
+
 fun Route.rawDocRoutes(
     dbConnectionProvider: () -> Connection,
     driveBridge: RawDocDriveBridge
 ) {
     val istFmt = DateTimeFormatter.ofPattern("dd-MM-yyyy HH:mm:ss")
 
+    // Endpoint 1: Process an existing file already in rawdocument
     post("/api/rawdocs/process") {
         val expectedKey = System.getenv("STAFF_DOCS_API_KEY")?.trim().orEmpty()
         val providedKey = call.request.headers["x-api-key"]?.trim().orEmpty()
@@ -132,102 +256,17 @@ fun Route.rawDocRoutes(
 
         val response = withContext(Dispatchers.IO) {
             try {
-                // 1. Download file from rawdocument Drive folder
                 val fileBytes = driveBridge.downloadFileBytes(req.fileId)
-
-                // 2. Reuse KycDocumentVerifier Pass 1 OCR (PDFBox / Tesseract / DOCX-XML)
-                val docs = KycDocumentVerifier.extractFilesAndTextPass1(listOf(req.fileName to fileBytes))
-
-                // 3. Initial identifier extraction using a dummy master so Gemini Flash fallback can run too
-                val dummyMaster = KycMasterRecord(
-                    code = "RAW",
-                    name = "",
-                    dob = "",
-                    fathersName = "",
-                    aadhaar = "",
-                    pan = "",
-                    drivingLicence = "",
-                    accountNo = "",
-                    ifsc = ""
+                classifyMatchAndFileDocument(
+                    fileId = req.fileId,
+                    fileName = req.fileName,
+                    fileBytes = fileBytes,
+                    rawFolderId = req.rawFolderId,
+                    moveAndClean = req.moveAndClean,
+                    dbConnectionProvider = dbConnectionProvider,
+                    driveBridge = driveBridge,
+                    istFmt = istFmt
                 )
-                val initialScan = KycDocumentVerifier.verifyDocumentsWithFallback(dummyMaster, docs)
-                val extractedPan = initialScan.extractedData["pan"].orEmpty()
-                val extractedAcc = initialScan.extractedData["accountNumber"].orEmpty()
-                val combinedText = docs.joinToString("\n") { it.extractedText }
-                val detectedCategories = initialScan.filesProcessed
-                    .flatMap { it.matchedCategories }
-                    .distinct()
-                    .joinToString(", ")
-                    .ifBlank { "Document" }
-
-                // 4. Match against Turso MasterData
-                val matches = dbConnectionProvider().use { conn ->
-                    findMasterMatchesByExtractedData(conn, extractedPan, extractedAcc, combinedText)
-                }
-
-                when {
-                    matches.isEmpty() -> RawDocProcessResponse(
-                        status = "UNMATCHED",
-                        docType = detectedCategories,
-                        summaryNote = "No MasterData match found (PAN='$extractedPan', Acc='$extractedAcc')"
-                    )
-
-                    matches.size > 1 -> RawDocProcessResponse(
-                        status = "NEEDS_REVIEW",
-                        docType = detectedCategories,
-                        summaryNote = "Multiple matches: ${matches.joinToString { "${it.code} (${it.name})" }}"
-                    )
-
-                    else -> {
-                        val emp = matches.first()
-
-                        // 5. Re-run KycDocumentVerifier against the ACTUAL matched MasterData record
-                        val finalKyc = KycDocumentVerifier.verifyDocumentsWithFallback(emp, docs)
-                        val docTypes = finalKyc.filesProcessed
-                            .flatMap { it.matchedCategories }
-                            .distinct()
-                            .joinToString(", ")
-                            .ifBlank { detectedCategories }
-
-                        // 6. Move & Clean out of rawdocument into staff folder
-                        val (folderId, folderUrl) = driveBridge.getOrCreateStaffFolder(emp.code, emp.name)
-                        val newFileName = "${emp.code}_${req.fileName}"
-                        if (req.moveAndClean) {
-                            driveBridge.moveFileToFolder(
-                                fileId = req.fileId,
-                                fromParentId = req.rawFolderId,
-                                toParentId = folderId,
-                                newName = newFileName
-                            )
-                        }
-
-                        // 7. Append KYC summary to <CODE>_Document_Summary.txt
-                        val stamp = ZonedDateTime.now(ZoneId.of("Asia/Kolkata")).format(istFmt)
-                        val summaryLine = buildString {
-                            appendLine("[$stamp] $docTypes | File: $newFileName")
-                            appendLine("  KYC Summary: ${finalKyc.verifiedSummary}")
-                            if (finalKyc.alerts.isNotEmpty()) {
-                                appendLine("  Alerts: ${finalKyc.alerts.joinToString(" | ")}")
-                            }
-                            appendLine()
-                        }
-                        driveBridge.appendTextFile(
-                            folderId = folderId,
-                            fileName = "${emp.code}_Document_Summary.txt",
-                            contentToAppend = summaryLine
-                        )
-
-                        RawDocProcessResponse(
-                            status = "COMPLETED",
-                            docType = docTypes,
-                            matchedCode = emp.code,
-                            matchedName = emp.name,
-                            kycResult = finalKyc.verifiedSummary,
-                            targetFolderUrl = folderUrl,
-                            summaryNote = "Moved to staff folder & updated ${emp.code}_Document_Summary.txt"
-                        )
-                    }
-                }
             } catch (e: Exception) {
                 RawDocProcessResponse(
                     status = "ERROR",
@@ -238,21 +277,71 @@ fun Route.rawDocRoutes(
 
         call.respond(HttpStatusCode.OK, response)
     }
-}
 
+    // Endpoint 2: Direct Base64 upload from Apps Script (Ktor saves to rawdocument itself)
+    post("/api/rawdocs/upload-and-process") {
+        val expectedKey = System.getenv("STAFF_DOCS_API_KEY")?.trim().orEmpty()
+        val providedKey = call.request.headers["x-api-key"]?.trim().orEmpty()
+        if (expectedKey.isNotBlank() && providedKey != expectedKey) {
+            return@post call.respond(
+                HttpStatusCode.Unauthorized,
+                RawDocProcessResponse(status = "ERROR", errorMessage = "Invalid API key")
+            )
+        }
+
+        val req = call.receive<RawDocUploadRequest>()
+
+        val response = withContext(Dispatchers.IO) {
+            try {
+                val fileBytes = Base64.getDecoder().decode(req.fileContentBase64)
+                val savedFileId = driveBridge.saveFileToFolder(
+                    folderId = req.rawFolderId,
+                    fileName = req.fileName,
+                    mimeType = req.mimeType,
+                    bytes = fileBytes
+                )
+                classifyMatchAndFileDocument(
+                    fileId = savedFileId,
+                    fileName = req.fileName,
+                    fileBytes = fileBytes,
+                    rawFolderId = req.rawFolderId,
+                    moveAndClean = req.moveAndClean,
+                    dbConnectionProvider = dbConnectionProvider,
+                    driveBridge = driveBridge,
+                    istFmt = istFmt
+                )
+            } catch (e: Exception) {
+                RawDocProcessResponse(
+                    status = "ERROR",
+                    errorMessage = e.localizedMessage ?: "RawDoc upload & processing failed"
+                )
+            }
+        }
+
+        call.respond(HttpStatusCode.OK, response)
+    }
+}
 
 fun Route.configureRawDocRoutes(driveService: GoogleDriveService) {
     val rawDocDriveBridge = object : RawDocDriveBridge {
         override fun downloadFileBytes(fileId: String): ByteArray {
-            val (_, _, bytes) = GoogleDriveReportService.downloadStaffFile(fileId)
-            return bytes
+            return driveService.downloadFileBytes(fileId)
+        }
+
+        override fun saveFileToFolder(
+            folderId: String,
+            fileName: String,
+            mimeType: String,
+            bytes: ByteArray
+        ): String {
+            return driveService.uploadFile(folderId, fileName, mimeType, bytes).id
         }
 
         override fun getOrCreateStaffFolder(empCode: String, empName: String): Pair<String, String> {
+            val rootId = driveService.resolveRootFolderId()
             val folderName = "${empCode.uppercase()} - $empName"
-            val folderId = driveService.getOrCreateFolder(folderName)
-            val folderUrl = "https://drive.google.com/drive/folders/$folderId"
-            return folderId to folderUrl
+            val folder = driveService.findOrCreateFolderExact(rootId, folderName)
+            return folder.id to folder.viewUrl
         }
 
         override fun moveFileToFolder(
@@ -269,7 +358,25 @@ fun Route.configureRawDocRoutes(driveService: GoogleDriveService) {
             fileName: String,
             contentToAppend: String
         ) {
-            driveService.appendTextFileInFolder(folderId, fileName, contentToAppend)
+            val existingText = try {
+                val existingFile = driveService.listFilesInFolder(folderId)
+                    .firstOrNull { it.name.equals(fileName, ignoreCase = true) }
+                if (existingFile != null) {
+                    driveService.downloadFileBytes(existingFile.id).toString(Charsets.UTF_8)
+                } else {
+                    ""
+                }
+            } catch (_: Exception) {
+                ""
+            }
+
+            val updatedText = if (existingText.isBlank()) {
+                contentToAppend
+            } else {
+                existingText.trimEnd() + "\n" + contentToAppend
+            }
+
+            driveService.upsertTextFile(folderId, fileName, updatedText)
         }
     }
 
