@@ -25,6 +25,7 @@ import java.sql.Connection
 import java.util.Base64
 import java.util.zip.ZipInputStream
 import javax.imageio.ImageIO
+import org.apache.pdfbox.multipdf.Splitter
 
 @Serializable
 data class KycMasterRecord(
@@ -235,6 +236,19 @@ object KycDocumentVerifier {
                 if (flattenedFiles.size >= maxFileCount) {
                     throw RuntimeException("Upload exceeded maximum limit of $maxFileCount files")
                 }
+
+                // 2 MB ରୁ ବଡ଼ PDF କୁ 2-2 ପେଜ୍‌ରେ ଭାଗ (split) କରିବ
+                val pdfSplitThreshold = 2L * 1024 * 1024
+                if (lower.endsWith(".pdf") && bytes.size > pdfSplitThreshold) {
+                    val parts = splitPdfIntoChunks(fileName, bytes, pagesPerChunk = 2)
+                    if (parts.size > 1) {
+                        for ((partName, partBytes) in parts) {
+                            flattenedFiles.add(partName to partBytes)
+                        }
+                        return
+                    }
+                }
+
                 totalUncompressedBytes += bytes.size
                 if (totalUncompressedBytes > maxBytes) {
                     throw RuntimeException("Upload exceeded maximum uncompressed limit of 25 MB")
@@ -333,6 +347,42 @@ object KycDocumentVerifier {
             return sb.toString() to "Tesseract-PDF"
         }
     }
+
+
+private fun splitPdfIntoChunks(
+        originalName: String,
+        pdfBytes: ByteArray,
+        pagesPerChunk: Int = 2
+    ): List<Pair<String, ByteArray>> {
+        val baseName = originalName.removeSuffix(".pdf").removeSuffix(".PDF")
+        val result = mutableListOf<Pair<String, ByteArray>>()
+        try {
+            Loader.loadPDF(pdfBytes).use { doc ->
+                if (doc.numberOfPages <= pagesPerChunk) {
+                    return listOf(originalName to pdfBytes)
+                }
+                val splitter = Splitter().apply { setSplitAtPage(pagesPerChunk) }
+                val splitDocs = splitter.split(doc)
+                try {
+                    splitDocs.forEachIndexed { idx, partDoc ->
+                        val startPage = idx * pagesPerChunk + 1
+                        val endPage = minOf(startPage + partDoc.numberOfPages - 1, doc.numberOfPages)
+                        ByteArrayOutputStream().use { out ->
+                            partDoc.save(out)
+                            result.add("${baseName}_p${startPage}-${endPage}.pdf" to out.toByteArray())
+                        }
+                    }
+                } finally {
+                    splitDocs.forEach { it.close() }
+                }
+            }
+        } catch (t: Throwable) {
+            println("PDF split skipped for $originalName: ${t::class.simpleName}")
+            return listOf(originalName to pdfBytes)
+        }
+        return result
+    }
+
 
     /**
      * Pass 2 Fallback: Calls Gemini Flash API on blurry/unreadable scans, WebP images, or unmatched KYC docs.
