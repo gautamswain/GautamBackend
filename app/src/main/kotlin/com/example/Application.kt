@@ -359,6 +359,9 @@ routing {
         authRoutes { TursoDatabaseService.getConnection() ?: throw IllegalStateException("DB connection failed") }
         adminLoginControlRoutes { TursoDatabaseService.getConnection() ?: throw IllegalStateException("DB connection failed") }
         kycVerificationRoutes { TursoDatabaseService.getConnection() ?: throw IllegalStateException("DB connection failed") }
+
+configureRawDocRoutes(driveService)
+
         masterDataUpdateRoutes { TursoDatabaseService.getConnection() ?: throw IllegalStateException("DB connection failed") }
         reportMeRouting { TursoDatabaseService.getConnection() }
 
