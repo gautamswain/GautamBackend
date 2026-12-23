@@ -722,30 +722,63 @@ object BulkLetterService {
             }
         }
 
-        fun fetchSingleBranchMail(branchName: String): String {
-            if (branchName.isBlank()) return ""
+        fun fetchSingleBranchMail(branchName: String, empCode: String): String {
+            val cleanCode = empCode.trim()
+            val cleanBranch = branchName.trim()
+            val roleToMailCol = listOf(
+                "bh" to "mail3bh",
+                "zone" to "mail2cm",
+                "area" to "mail1am",
+                "bic" to "mailbr"
+            )
+
             try {
                 conn.createStatement().use { stmt ->
                     stmt.executeQuery("SELECT * FROM BranchDetails").use { rs ->
                         val meta = rs.metaData
                         val colCount = meta.columnCount
+                        var matchedRoleMail = ""
+                        var matchedRolePriority = Int.MAX_VALUE
+                        var fallbackBranchMail = ""
+
                         while (rs.next()) {
                             var bName = ""
-                            var mailBr = ""
+                            val colValues = mutableMapOf<String, String>()
+
                             for (i in 1..colCount) {
                                 val col = meta.getColumnName(i).trim().lowercase()
                                 val valStr = rs.getString(i)?.trim().orEmpty()
+                                colValues[col] = valStr
                                 if (bName.isBlank() && col in setOf("branchname", "branch", "branch_name", "name")) {
                                     bName = valStr
                                 }
-                                if (col == "mailbr") {
-                                    mailBr = extractCleanEmail(valStr)
+                            }
+
+                            // 1. Check if employee's code is in bh / zone / area / bic
+                            if (cleanCode.isNotBlank()) {
+                                for ((priority, pair) in roleToMailCol.withIndex()) {
+                                    val (roleCol, mailCol) = pair
+                                    val roleVal = colValues[roleCol].orEmpty()
+                                    if (roleVal.equals(cleanCode, ignoreCase = true) && priority < matchedRolePriority) {
+                                        val mail = extractCleanEmail(colValues[mailCol].orEmpty())
+                                        if (mail.isNotBlank()) {
+                                            matchedRoleMail = mail
+                                            matchedRolePriority = priority
+                                        }
+                                    }
                                 }
                             }
-                            if (bName.equals(branchName.trim(), ignoreCase = true) && mailBr.isNotBlank()) {
-                                return mailBr
+
+                            // 2. Fallback: employee's own branch mailbr
+                            if (fallbackBranchMail.isBlank() &&
+                                cleanBranch.isNotBlank() &&
+                                bName.equals(cleanBranch, ignoreCase = true)
+                            ) {
+                                fallbackBranchMail = extractCleanEmail(colValues["mailbr"].orEmpty())
                             }
                         }
+
+                        return matchedRoleMail.ifBlank { fallbackBranchMail }
                     }
                 }
             } catch (_: Exception) { }
@@ -778,7 +811,7 @@ object BulkLetterService {
                         .forEach { addCleanEmail(it) }
                 }
                 token.equals("branch", ignoreCase = true) -> {
-                    addCleanEmail(fetchSingleBranchMail(emp.branch))
+                    addCleanEmail(fetchSingleBranchMail(emp.branch, emp.code))
                 }
                 token.contains("@") -> {
                     addCleanEmail(token)
