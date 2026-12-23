@@ -478,7 +478,9 @@ object GoogleDocLetterService {
             "{21}" to interviewDate,
             "{emp_mail}" to emp.email,
             "{wef}" to effectiveWef,
-            "{x}" to passcode
+            "{x}" to passcode,
+            "{s1}" to (row.s1?.takeIf { it.isNotBlank() } ?: ""),
+            "{s2}" to (row.s2?.takeIf { it.isNotBlank() } ?: ""),
+            "{s3}" to (row.s3?.takeIf { it.isNotBlank() } ?: "")
         )
     }
-}
