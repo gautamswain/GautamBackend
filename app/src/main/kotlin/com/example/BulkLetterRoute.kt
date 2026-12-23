@@ -26,9 +26,9 @@ data class BulkLetterRow(
     val wef: String? = null,
     val address: String? = null,
     val dol: String? = null,
-    val s1: String? = null,
-    val s2: String? = null,
-    val s3: String? = null
+    val T1: String? = null,
+    val T2: String? = null,
+    val T3: String? = null
 )
 
 

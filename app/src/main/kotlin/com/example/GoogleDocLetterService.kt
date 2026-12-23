@@ -479,8 +479,8 @@ object GoogleDocLetterService {
             "{emp_mail}" to emp.email,
             "{wef}" to effectiveWef,
             "{x}" to passcode,
-            "{s1}" to (row.s1?.takeIf { it.isNotBlank() } ?: ""),
-            "{s2}" to (row.s2?.takeIf { it.isNotBlank() } ?: ""),
-            "{s3}" to (row.s3?.takeIf { it.isNotBlank() } ?: "")
+            "{T1}" to (row.T1?.takeIf { it.isNotBlank() } ?: ""),
+            "{T2}" to (row.T2?.takeIf { it.isNotBlank() } ?: ""),
+            "{T3}" to (row.T3?.takeIf { it.isNotBlank() } ?: "")
         )
     }
