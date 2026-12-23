@@ -25,8 +25,12 @@ data class BulkLetterRow(
     @SerialName("dBranch") val dBranch: String? = null,
     val wef: String? = null,
     val address: String? = null,
-    val dol: String? = null
+    val dol: String? = null,
+    val s1: String? = null,
+    val s2: String? = null,
+    val s3: String? = null
 )
+
 
 @Serializable
 data class GenerateLetterRequest(
