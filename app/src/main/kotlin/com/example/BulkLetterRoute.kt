@@ -26,11 +26,13 @@ data class BulkLetterRow(
     val wef: String? = null,
     val address: String? = null,
     val dol: String? = null,
-    val T1: String? = null,
-    val T2: String? = null,
-    val T3: String? = null
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @JsonNames("t1", "T1") val T1: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @JsonNames("t2", "T2") val T2: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @JsonNames("t3", "T3") val T3: String? = null
 )
-
 
 @Serializable
 data class GenerateLetterRequest(
@@ -516,7 +518,6 @@ object BulkLetterService {
         val dojVal = emp.doj.ifBlank { "DOJ Missing" }
         val dolVal = effectiveDolOrWef.ifBlank { "DOL/WEF Missing" }
 
-        
         val cleanSalary = emp.salary.trim()
         val amountLong = cleanSalary
             .replace("Rs.", "", ignoreCase = true)
@@ -590,13 +591,107 @@ object BulkLetterService {
         }
     }
 
-    fun resolveEmailField(conn: Connection, rawToken: String, emp: MasterEmployeeData): String {
+    fun fetchPipeEmails(
+        conn: Connection,
+        emp: MasterEmployeeData,
+        dBranch: String? = null,
+        extraTexts: List<String> = emptyList(),
+        customBranch: String? = null
+    ): List<String> {
+        val result = linkedSetOf<String>()
+        val cleanEmpCode = emp.code.trim()
+        val cleanEmpName = emp.name
+            .replace(Regex("^(?i)(Mr\\.|Mr|Ms\\.|Ms|Mrs\\.|Mrs|Miss|Dr\\.|Shri|Smt\\.)\\s*"), "")
+            .trim()
+
+        val directTargetBranches = mutableSetOf<String>()
+        if (!customBranch.isNullOrBlank()) {
+            directTargetBranches.add(customBranch.trim().lowercase())
+        } else {
+            if (emp.branch.isNotBlank()) directTargetBranches.add(emp.branch.trim().lowercase())
+            if (!dBranch.isNullOrBlank()) directTargetBranches.add(dBranch.trim().lowercase())
+        }
+
+        val combinedExtraText = if (customBranch.isNullOrBlank()) {
+            extraTexts.filter { it.isNotBlank() }.joinToString(" ")
+        } else {
+            ""
+        }
+
+        val roleCols = setOf("bic", "area", "zone", "bh")
+        val mailCols = setOf("mailbr", "mail1am", "mail2cm", "mail3bh")
+
+        try {
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery("SELECT * FROM BranchDetails").use { rs ->
+                    val meta = rs.metaData
+                    val colCount = meta.columnCount
+
+                    while (rs.next()) {
+                        var branchName = ""
+                        var isResponsibleMatch = false
+                        val rowEmails = mutableListOf<String>()
+
+                        for (i in 1..colCount) {
+                            val col = meta.getColumnName(i).trim().lowercase()
+                            val valStr = rs.getString(i)?.trim().orEmpty()
+
+                            if (branchName.isBlank() && col in setOf("branchname", "branch", "branch_name", "name")) {
+                                branchName = valStr
+                            }
+
+                            if (customBranch.isNullOrBlank() && col in roleCols && valStr.isNotBlank()) {
+                                val codeMatch = cleanEmpCode.isNotBlank() && valStr.equals(cleanEmpCode, ignoreCase = true)
+                                val nameMatch = cleanEmpName.isNotBlank() && valStr.equals(cleanEmpName, ignoreCase = true)
+                                if (codeMatch || nameMatch) {
+                                    isResponsibleMatch = true
+                                }
+                            }
+
+                            if (col in mailCols) {
+                                val cleanMail = extractCleanEmail(valStr)
+                                if (cleanMail.isNotBlank()) {
+                                    rowEmails.add(cleanMail)
+                                }
+                            }
+                        }
+
+                        if (branchName.isBlank()) continue
+
+                        val branchLower = branchName.trim().lowercase()
+                        val isDirectMatch = branchLower in directTargetBranches
+                        val isTextMatch = combinedExtraText.isNotBlank() &&
+                            Regex("\\b${Regex.escape(branchName.trim())}\\b", RegexOption.IGNORE_CASE)
+                                .containsMatchIn(combinedExtraText)
+
+                        if (isDirectMatch || isResponsibleMatch || isTextMatch) {
+                            result.addAll(rowEmails)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) { }
+
+        return result.toList()
+    }
+
+    fun resolveEmailField(
+        conn: Connection,
+        rawToken: String,
+        emp: MasterEmployeeData,
+        dBranch: String? = null,
+        extraTexts: List<String> = emptyList(),
+        excludeEmails: Set<String> = emptySet()
+    ): String {
         val tokens = rawToken.split(",").map { it.trim() }.filter { it.isNotBlank() }
         val resolved = linkedSetOf<String>()
+        val excludedLower = excludeEmails.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
 
         fun addCleanEmail(raw: String) {
             val clean = extractCleanEmail(raw)
-            if (clean.isNotBlank()) resolved.add(clean)
+            if (clean.isNotBlank() && clean.lowercase() !in excludedLower) {
+                resolved.add(clean)
+            }
         }
 
         fun fetchMasterEmails(targetCode: String): Pair<String?, String?> {
@@ -627,9 +722,8 @@ object BulkLetterService {
             }
         }
 
-        fun fetchBranchEmails(branchName: String, pipeAll: Boolean): List<String> {
-            if (branchName.isBlank()) return emptyList()
-            val found = mutableListOf<String>()
+        fun fetchSingleBranchMail(branchName: String): String {
+            if (branchName.isBlank()) return ""
             try {
                 conn.createStatement().use { stmt ->
                     stmt.executeQuery("SELECT * FROM BranchDetails").use { rs ->
@@ -638,36 +732,24 @@ object BulkLetterService {
                         while (rs.next()) {
                             var bName = ""
                             var mailBr = ""
-                            val pipeList = mutableListOf<String>()
-
                             for (i in 1..colCount) {
                                 val col = meta.getColumnName(i).trim().lowercase()
                                 val valStr = rs.getString(i)?.trim().orEmpty()
-                                if (bName.isBlank() && col in setOf("branch", "branch_name", "branchname", "name")) {
+                                if (bName.isBlank() && col in setOf("branchname", "branch", "branch_name", "name")) {
                                     bName = valStr
                                 }
-                                val cleanMail = extractCleanEmail(valStr)
-                                if (col == "mailbr" && cleanMail.isNotBlank()) {
-                                    mailBr = cleanMail
-                                }
-                                if (cleanMail.isNotBlank() && col in setOf("mailbr", "mail1am", "mail2cm", "mail3bh", "1am", "2cm", "3bh")) {
-                                    pipeList.add(cleanMail)
+                                if (col == "mailbr") {
+                                    mailBr = extractCleanEmail(valStr)
                                 }
                             }
-
-                            if (bName.equals(branchName.trim(), ignoreCase = true)) {
-                                if (pipeAll) {
-                                    found.addAll(pipeList)
-                                } else if (mailBr.isNotBlank()) {
-                                    found.add(mailBr)
-                                }
-                                break
+                            if (bName.equals(branchName.trim(), ignoreCase = true) && mailBr.isNotBlank()) {
+                                return mailBr
                             }
                         }
                     }
                 }
             } catch (_: Exception) { }
-            return found
+            return ""
         }
 
         for (token in tokens) {
@@ -687,10 +769,16 @@ object BulkLetterService {
                     if (emp.email.contains("@")) addCleanEmail(emp.email)
                 }
                 token.equals("pipe", ignoreCase = true) -> {
-                    fetchBranchEmails(emp.branch, pipeAll = true).forEach { addCleanEmail(it) }
+                    fetchPipeEmails(conn, emp, dBranch = dBranch, extraTexts = extraTexts)
+                        .forEach { addCleanEmail(it) }
+                }
+                token.startsWith("pipe:", ignoreCase = true) -> {
+                    val customB = token.substringAfter(":").trim()
+                    fetchPipeEmails(conn, emp, customBranch = customB)
+                        .forEach { addCleanEmail(it) }
                 }
                 token.equals("branch", ignoreCase = true) -> {
-                    fetchBranchEmails(emp.branch, pipeAll = false).forEach { addCleanEmail(it) }
+                    addCleanEmail(fetchSingleBranchMail(emp.branch))
                 }
                 token.contains("@") -> {
                     addCleanEmail(token)
@@ -1032,8 +1120,23 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
             parentConfig.body, empData, row, responsibleBranches, probationPeriod,
             resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
         )
-        val resolvedToMail = BulkLetterService.resolveEmailField(conn, parentConfig.tomail, empData)
-        val resolvedCcMail = BulkLetterService.resolveEmailField(conn, parentConfig.ccmail, empData)
+        val extraTexts = listOfNotNull(row.T1, row.T2, row.T3)
+        val resolvedToMail = BulkLetterService.resolveEmailField(
+            conn = conn,
+            rawToken = parentConfig.tomail,
+            emp = empData,
+            dBranch = row.dBranch,
+            extraTexts = extraTexts
+        )
+        val toEmailSet = resolvedToMail.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val resolvedCcMail = BulkLetterService.resolveEmailField(
+            conn = conn,
+            rawToken = parentConfig.ccmail,
+            emp = empData,
+            dBranch = row.dBranch,
+            extraTexts = extraTexts,
+            excludeEmails = toEmailSet
+        )
 
         BulkLetterService.insertLetterEmailRecord(
             conn = conn,
@@ -1202,7 +1305,7 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
                 )
                 return@post
             }
-		
+
             val cleanHtml = req.templete.replace(Regex("\\s*\\n\\s*"), " ").trim()
             val excelWef = DateUtils.toExcelSerial(req.wef)
 
@@ -1585,8 +1688,23 @@ fun Route.bulkLetterRoutes(dbConnectionProvider: () -> Connection) {
                         val resolvedBody = BulkLetterService.applyPlaceholders(
                             letterConfig.body, empData, row, responsibleBranches, probationPeriod, resolvedWef, isEmailField = true, overrideTodayDate = effectiveLetterDate
                         )
-                        val resolvedToMail = BulkLetterService.resolveEmailField(conn, letterConfig.tomail, empData)
-                        val resolvedCcMail = BulkLetterService.resolveEmailField(conn, letterConfig.ccmail, empData)
+                        val extraTexts = listOfNotNull(row.T1, row.T2, row.T3)
+                        val resolvedToMail = BulkLetterService.resolveEmailField(
+                            conn = conn,
+                            rawToken = letterConfig.tomail,
+                            emp = empData,
+                            dBranch = row.dBranch,
+                            extraTexts = extraTexts
+                        )
+                        val toEmailSet = resolvedToMail.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                        val resolvedCcMail = BulkLetterService.resolveEmailField(
+                            conn = conn,
+                            rawToken = letterConfig.ccmail,
+                            emp = empData,
+                            dBranch = row.dBranch,
+                            extraTexts = extraTexts,
+                            excludeEmails = toEmailSet
+                        )
 
                         BulkLetterService.insertLetterEmailRecord(
                             conn = conn,

@@ -2,8 +2,8 @@ package com.example
 
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
-import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -47,10 +47,7 @@ object GoogleDocLetterService {
         passcode: String,
         accessToken: String
     ): ByteArray = withContext(Dispatchers.IO) {
-        val copyBody = buildJsonObject {
-            put("name", tempTitle)
-            put("mimeType", "application/vnd.google-apps.document")
-        }.toString()
+        val copyBody = buildJsonObject { put("name", tempTitle) }.toString()
         val copyReq = HttpRequest.newBuilder()
             .uri(URI.create("https://www.googleapis.com/drive/v3/files/$templateDocId/copy"))
             .header("Authorization", "Bearer $accessToken")
@@ -79,10 +76,9 @@ object GoogleDocLetterService {
                 passcode = passcode
             )
 
-            // 1. Replace all standard placeholders (excluding {x} and {x1} so indices stay accurate)
             val textRequests = buildJsonArray {
                 for ((placeholder, value) in replacements) {
-                    if (placeholder.equals("{x}", ignoreCase = true) || placeholder.equals("{x1}", ignoreCase = true)) continue
+                    if (placeholder == "{x}" || placeholder == "{x1}") continue
                     addJsonObject {
                         putJsonObject("replaceAllText") {
                             putJsonObject("containsText") {
@@ -110,18 +106,17 @@ object GoogleDocLetterService {
                 }
             }
 
-            // 2. Replace {X1} / {x1} placeholder directly with the QR code image
+            // Insert QR code into Header top-right margin if passcode is non-blank
             if (passcode.isNotBlank()) {
                 val qrBytes = generateQrCodePngBytes(passcode)
-                val uploaded = uploadPublicTempImage(qrBytes, accessToken)
-                if (uploaded != null) {
-                    tempQrFileId = uploaded.first
-                    val publicImageUrl = uploaded.second
-                    replacePlaceholderWithQrImage(copiedDocId, "{x1}", publicImageUrl, accessToken)
+                tempQrFileId = uploadPublicTempImage(qrBytes, accessToken)
+                if (tempQrFileId != null) {
+                    val qrImageUrl = "https://www.googleapis.com/drive/v3/files/$tempQrFileId?alt=media"
+                    insertQrIntoDocumentHeader(copiedDocId, qrImageUrl, accessToken)
                 }
             }
 
-            // 3. Replace {X} / {x} with passcode text, and remove any leftover {x1} if passcode was blank
+            // Replace {x} passcode placeholder & remove {x1} if present
             val passcodeRequest = buildJsonObject {
                 putJsonArray("requests") {
                     addJsonObject {
@@ -152,7 +147,6 @@ object GoogleDocLetterService {
                 .build()
             httpClient.send(passcodeReq, HttpResponse.BodyHandlers.ofString())
 
-            // 4. Export as PDF
             val exportReq = HttpRequest.newBuilder()
                 .uri(URI.create("https://www.googleapis.com/drive/v3/files/$copiedDocId/export?mimeType=application/pdf"))
                 .header("Authorization", "Bearer $accessToken")
@@ -190,13 +184,13 @@ object GoogleDocLetterService {
         hints[EncodeHintType.MARGIN] = 1
         hints[EncodeHintType.ERROR_CORRECTION] = ErrorCorrectionLevel.L
 
-        val bitMatrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 200, 200, hints)
+        val bitMatrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 150, 150, hints)
         val width = bitMatrix.width
         val height = bitMatrix.height
         val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
         for (x in 0 until width) {
             for (y in 0 until height) {
-                image.setRGB(x, y, if (bitMatrix[x, y]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
+                image.setRGB(x, y, if (bitMatrix.get(x, y)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
             }
         }
         val baos = ByteArrayOutputStream()
@@ -204,17 +198,13 @@ object GoogleDocLetterService {
         return baos.toByteArray()
     }
 
-    /**
-     * Uploads QR PNG to Drive, makes it publicly readable, and returns Pair(fileId, directPublicImageUrl)
-     * using lh3.googleusercontent.com so Google Docs API insertInlineImage fetches it without auth redirect failures.
-     */
-    private fun uploadPublicTempImage(pngBytes: ByteArray, accessToken: String): Pair<String, String>? {
+    private fun uploadPublicTempImage(pngBytes: ByteArray, accessToken: String): String? {
         val metadata = buildJsonObject {
-            put("name", "temp_qr_${System.currentTimeMillis()}.png")
+            put("name", "temp_qr.png")
             put("mimeType", "image/png")
         }.toString()
 
-        val boundary = "foo_bar_baz_qr"
+        val boundary = "foo_bar_baz"
         val bodyBytes = ByteArrayOutputStream().apply {
             write("--$boundary\r\n".toByteArray())
             write("Content-Type: application/json; charset=UTF-8\r\n\r\n".toByteArray())
@@ -233,10 +223,7 @@ object GoogleDocLetterService {
             .build()
 
         val uploadResp = httpClient.send(uploadReq, HttpResponse.BodyHandlers.ofString())
-        if (uploadResp.statusCode() !in 200..299) {
-            println("QR TEMP UPLOAD FAILED (${uploadResp.statusCode()}): ${uploadResp.body()}")
-            return null
-        }
+        if (uploadResp.statusCode() !in 200..299) return null
 
         val fileId = json.parseToJsonElement(uploadResp.body()).jsonObject["id"]?.jsonPrimitive?.content ?: return null
 
@@ -250,28 +237,12 @@ object GoogleDocLetterService {
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(permBody, StandardCharsets.UTF_8))
             .build()
-        val permResp = httpClient.send(permReq, HttpResponse.BodyHandlers.ofString())
-        if (permResp.statusCode() !in 200..299) {
-            println("QR PERMISSION FAILED (${permResp.statusCode()}): ${permResp.body()}")
-        }
+        httpClient.send(permReq, HttpResponse.BodyHandlers.ofString())
 
-        // Direct Google CDN URL that Google Docs API insertInlineImage accepts reliably
-        val directPublicUrl = "https://lh3.googleusercontent.com/d/$fileId=s220"
-        return fileId to directPublicUrl
+        return fileId
     }
 
-    private data class PlaceholderOccurrence(
-        val segmentId: String?,
-        val startIndex: Int,
-        val endIndex: Int
-    )
-
-    private fun replacePlaceholderWithQrImage(
-        docId: String,
-        placeholder: String,
-        imageUrl: String,
-        accessToken: String
-    ) {
+    private fun insertQrIntoDocumentHeader(docId: String, imageUrl: String, accessToken: String) {
         val getReq = HttpRequest.newBuilder()
             .uri(URI.create("https://docs.googleapis.com/v1/documents/$docId"))
             .header("Authorization", "Bearer $accessToken")
@@ -282,124 +253,76 @@ object GoogleDocLetterService {
         if (getResp.statusCode() !in 200..299) return
 
         val docJson = json.parseToJsonElement(getResp.body()).jsonObject
-        val occurrences = mutableListOf<PlaceholderOccurrence>()
+        var headerId = docJson["headers"]?.jsonObject?.entries?.firstOrNull()?.key
 
-        fun scanStructuralElements(elements: JsonArray?, segmentId: String?) {
-            if (elements == null) return
-            for (el in elements) {
-                val obj = el.jsonObject
-                val pElements = obj["paragraph"]?.jsonObject?.get("elements")?.jsonArray
-                if (pElements != null) {
-                    // Concatenate runs within the paragraph so split formatting like "{" + "X1}" is still matched
-                    val fullText = StringBuilder()
-                    val indexMap = mutableListOf<Int>()
-                    for (pEl in pElements) {
-                        val pObj = pEl.jsonObject
-                        val content = pObj["textRun"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
-                        val baseStart = pObj["startIndex"]?.jsonPrimitive?.intOrNull
-                        if (content != null && baseStart != null) {
-                            for (i in content.indices) {
-                                fullText.append(content[i])
-                                indexMap.add(baseStart + i)
-                            }
-                        }
-                    }
-
-                    val paraStr = fullText.toString()
-                    var searchFrom = 0
-                    while (true) {
-                        val idx = paraStr.indexOf(placeholder, searchFrom, ignoreCase = true)
-                        if (idx < 0) break
-                        val startDocIdx = indexMap[idx]
-                        val endDocIdx = indexMap[idx + placeholder.length - 1] + 1
-                        occurrences.add(
-                            PlaceholderOccurrence(
-                                segmentId = segmentId,
-                                startIndex = startDocIdx,
-                                endIndex = endDocIdx
-                            )
-                        )
-                        searchFrom = idx + placeholder.length
-                    }
-                }
-
-                obj["table"]?.jsonObject?.get("tableRows")?.jsonArray?.forEach { rowEl ->
-                    rowEl.jsonObject["tableCells"]?.jsonArray?.forEach { cellEl ->
-                        scanStructuralElements(cellEl.jsonObject["content"]?.jsonArray, segmentId)
+        val requests = buildJsonArray {
+            if (headerId == null) {
+                addJsonObject {
+                    putJsonObject("createHeader") {
+                        putJsonObject("sectionLocation") { put("type", "DEFAULT") }
+                        put("type", "DEFAULT")
                     }
                 }
             }
         }
 
-        // Scan body, headers, and footers
-        scanStructuralElements(docJson["body"]?.jsonObject?.get("content")?.jsonArray, null)
-        docJson["headers"]?.jsonObject?.forEach { (hId, hVal) ->
-            scanStructuralElements(hVal.jsonObject["content"]?.jsonArray, hId)
-        }
-        docJson["footers"]?.jsonObject?.forEach { (fId, fVal) ->
-            scanStructuralElements(fVal.jsonObject["content"]?.jsonArray, fId)
-        }
-
-        if (occurrences.isEmpty()) {
-            println("QR PLACEHOLDER '$placeholder' NOT FOUND IN DOC $docId")
-            return
-        }
-
-        // Reverse order so earlier indices do not shift
-        val sortedOccurrences = occurrences.sortedWith(
-            compareBy<PlaceholderOccurrence> { it.segmentId ?: "" }.thenByDescending { it.startIndex }
-        )
-
-        val requests = buildJsonArray {
-            for (occ in sortedOccurrences) {
-                addJsonObject {
-                    putJsonObject("deleteContentRange") {
-                        putJsonObject("range") {
-                            if (occ.segmentId != null) put("segmentId", occ.segmentId)
-                            put("startIndex", occ.startIndex)
-                            put("endIndex", occ.endIndex)
-                        }
-                    }
+        if (headerId == null) {
+            val batchBody = buildJsonObject { put("requests", requests) }.toString()
+            val batchReq = HttpRequest.newBuilder()
+                .uri(URI.create("https://docs.googleapis.com/v1/documents/$docId:batchUpdate"))
+                .header("Authorization", "Bearer $accessToken")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(batchBody, StandardCharsets.UTF_8))
+                .build()
+            val batchResp = httpClient.send(batchReq, HttpResponse.BodyHandlers.ofString())
+            if (batchResp.statusCode() in 200..299) {
+                val refetchResp = httpClient.send(getReq, HttpResponse.BodyHandlers.ofString())
+                if (refetchResp.statusCode() in 200..299) {
+                    val refetchJson = json.parseToJsonElement(refetchResp.body()).jsonObject
+                    headerId = refetchJson["headers"]?.jsonObject?.entries?.firstOrNull()?.key
                 }
+            }
+        }
+
+        if (headerId != null) {
+            val imgRequests = buildJsonArray {
                 addJsonObject {
                     putJsonObject("insertInlineImage") {
                         putJsonObject("location") {
-                            if (occ.segmentId != null) put("segmentId", occ.segmentId)
-                            put("index", occ.startIndex)
+                            put("segmentId", headerId)
+                            put("index", 0)
                         }
                         put("uri", imageUrl)
                         putJsonObject("objectSize") {
-                            putJsonObject("height") { put("magnitude", 42.0); put("unit", "PT") }
-                            putJsonObject("width") { put("magnitude", 42.0); put("unit", "PT") }
+                            putJsonObject("height") { put("magnitude", 34.0); put("unit", "PT") }
+                            putJsonObject("width") { put("magnitude", 34.0); put("unit", "PT") }
                         }
                     }
                 }
+                addJsonObject {
+                    putJsonObject("updateParagraphStyle") {
+                        putJsonObject("range") {
+                            put("segmentId", headerId)
+                            put("startIndex", 0)
+                            put("endIndex", 1)
+                        }
+                        putJsonObject("paragraphStyle") {
+                            put("alignment", "END")
+                        }
+                        put("fields", "alignment")
+                    }
+                }
             }
-        }
 
-        val batchBody = buildJsonObject { put("requests", requests) }.toString()
-        val batchReq = HttpRequest.newBuilder()
-            .uri(URI.create("https://docs.googleapis.com/v1/documents/$docId:batchUpdate"))
-            .header("Authorization", "Bearer $accessToken")
-            .header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(batchBody, StandardCharsets.UTF_8))
-            .build()
-        val updateResp = httpClient.send(batchReq, HttpResponse.BodyHandlers.ofString())
-        if (updateResp.statusCode() !in 200..299) {
-            println("QR INSERT INLINE IMAGE FAILED (${updateResp.statusCode()}): ${updateResp.body()}")
+            val imgBody = buildJsonObject { put("requests", imgRequests) }.toString()
+            val imgReq = HttpRequest.newBuilder()
+                .uri(URI.create("https://docs.googleapis.com/v1/documents/$docId:batchUpdate"))
+                .header("Authorization", "Bearer $accessToken")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(imgBody, StandardCharsets.UTF_8))
+                .build()
+            httpClient.send(imgReq, HttpResponse.BodyHandlers.ofString())
         }
-    }
-
-    private fun formatBranchDisplay(rawBranch: String): String {
-        val clean = rawBranch.trim()
-        if (clean.isBlank()) return ""
-        if (clean.equals("Head Office", ignoreCase = true) || clean.equals("HO", ignoreCase = true)) {
-            return "Head Office"
-        }
-        if (clean.endsWith("Branch", ignoreCase = true)) {
-            return clean
-        }
-        return "$clean Branch"
     }
 
     private fun buildPlaceholderMap(
@@ -412,18 +335,11 @@ object GoogleDocLetterService {
         passcode: String
     ): Map<String, String> {
         val effectiveBranch = row.dBranch?.takeIf { it.isNotBlank() } ?: emp.branch
-        val formattedEmpBranch = formatBranchDisplay(emp.branch.ifBlank { effectiveBranch })
-        val formattedDestBranch = formatBranchDisplay(row.dBranch?.takeIf { it.isNotBlank() } ?: emp.branch)
-
         val effectiveDesignation = row.promoTo?.takeIf { it.isNotBlank() } ?: emp.designation
         val effectiveAddress = formatAddressForLetter(row.address?.takeIf { it.isNotBlank() } ?: emp.presentAddress)
         val effectiveDolOrWef = row.dol?.takeIf { it.isNotBlank() }
-            ?: emp.dol.takeIf { it.isNotBlank() }
             ?: row.wef?.takeIf { it.isNotBlank() }
-            ?: resolvedWef
-        val effectiveWef = row.wef?.takeIf { it.isNotBlank() }
-            ?: emp.dol.takeIf { it.isNotBlank() }
-            ?: resolvedWef
+            ?: resolvedWef.ifBlank { emp.dol }
         val interviewDate = BulkLetterService.calculateInterviewDate(emp.doj).ifBlank { emp.doj }
 
         val amountLong = emp.salary.trim()
@@ -435,15 +351,15 @@ object GoogleDocLetterService {
             .substringBefore(".")
             .toLongOrNull()
 
-        val salaryWordsOnly = if (amountLong != null && amountLong > 0) {
-            BulkLetterService.convertToIndianRupeesWords(amountLong)
-        } else {
-            ""
-        }
+        val salaryWords = if (amountLong != null && amountLong > 0) BulkLetterService.convertToIndianRupeesWords(amountLong) else ""
+        val salaryDigits = if (amountLong != null && amountLong > 0) BulkLetterService.formatIndianNumber(amountLong) else emp.salary
+
+        val formattedEmpBranch = emp.branch
+        val effectiveWef = row.wef?.takeIf { it.isNotBlank() } ?: resolvedWef
 
         val fullSalaryText = if (amountLong != null && amountLong > 0) {
             val formattedNum = BulkLetterService.formatIndianNumber(amountLong)
-            "Rs. $formattedNum/- ($salaryWordsOnly)"
+            "Rs. $formattedNum/- ($salaryWords)"
         } else {
             emp.salary
         }
@@ -454,13 +370,13 @@ object GoogleDocLetterService {
             "Rs.{11}" to fullSalaryText,
             "Rs. {11}" to fullSalaryText,
             "{11}" to fullSalaryText,
-            "{12}" to salaryWordsOnly,
+            "{12}" to salaryWords,
             "{1}" to emp.name,
             "{2}" to emp.code,
             "{3}" to emp.department,
             "{4}" to emp.designation.ifBlank { effectiveDesignation },
             "{5}" to formattedEmpBranch,
-            "{6}" to formattedDestBranch,
+            "{6}" to (row.dBranch?.takeIf { it.isNotBlank() } ?: emp.branch),
             "{7}" to (row.promoTo?.takeIf { it.isNotBlank() } ?: emp.designation),
             "{8}" to emp.doj,
             "{9}" to effectiveDolOrWef,
@@ -484,3 +400,4 @@ object GoogleDocLetterService {
             "{T3}" to (row.T3?.takeIf { it.isNotBlank() } ?: "")
         )
     }
+}
