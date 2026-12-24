@@ -49,31 +49,58 @@ fun Route.newJoiningRouting() {
             }
         }
 
-        // Strict Branch lookup: returns canonical DB branchname if matched, otherwise returns raw trimmed input
-        // so Stage 1 triggers [Branch: ...] rectification instead of silently passing an invalid branch.
+        // Strict Branch lookup:
+        // 1) Direct / normalized text match against BranchDetails
+        // 2) Numeric token in 200..299 (e.g., 209, [209], {209}) -> 1-based row number (9th record)
         fun resolveBranchStrict(rawBranch: String): String {
             val clean = rawBranch.trim()
             if (clean.isBlank()) return ""
-            val key = clean.lowercase().replace(Regex("[^a-z0-9]"), "")
-            return branchLookup[key]
-                ?: officialBranches.find { it.equals(clean, ignoreCase = true) }
-                ?: clean
+
+            val nameOnly = clean
+                .replace(Regex("\\s*[-–—/]?\\s*\\(?\\d+\\)?\\s*$"), "")
+                .trim()
+            val fullKey = clean.lowercase().replace(Regex("[^a-z0-9]"), "")
+            val nameKey = nameOnly.lowercase().replace(Regex("[^a-z0-9]"), "")
+
+            branchLookup[fullKey]?.let { return it }
+            branchLookup[nameKey]?.let { return it }
+            officialBranches.find { it.equals(clean, ignoreCase = true) }?.let { return it }
+            officialBranches.find { it.equals(nameOnly, ignoreCase = true) }?.let { return it }
+
+            val branchRowNum = extractRowNumberInRange(clean, 200, 299)
+            if (branchRowNum != null && branchRowNum in 1..officialBranches.size) {
+                return officialBranches[branchRowNum - 1]
+            }
+
+            return clean
         }
 
-        // Strict Designation lookup: matches Designation table or shtcode aliases; returns raw input if unmatched
-        // so Stage 1 triggers [Designation: ...] rectification.
+       // Strict Designation lookup:
+        // 1) Direct text / shtcode match against designation table
+        // 2) Numeric token in 100..199 (e.g., 108, [108], {108}) -> 1-based row number (8th record)
         fun resolveDesignationStrict(rawDesignation: String): String {
             val clean = rawDesignation.trim()
             if (clean.isBlank()) return ""
-            val normalized = clean.lowercase().replace(".", "").replace(Regex("\\s+"), " ").trim()
+
+            val desigOnly = clean
+                .replace(Regex("\\s*[-–—/]?\\s*\\(?\\d+\\)?\\s*$"), "")
+                .trim()
+            val normalized = desigOnly.lowercase().replace(".", "").replace(Regex("\\s+"), " ").trim()
             val alphanumericKey = normalized.replace(Regex("[^a-z0-9]"), "")
 
-            return shtcodeMap[normalized]
-                ?: shtcodeMap[alphanumericKey]
-                ?: fullDesignationMap[clean.lowercase()]
-                ?: fullDesignationMap[alphanumericKey]
-                ?: officialDesignations.find { it.designation.equals(clean, ignoreCase = true) }?.designation
-                ?: clean
+            shtcodeMap[normalized]?.let { return it }
+            shtcodeMap[alphanumericKey]?.let { return it }
+            fullDesignationMap[desigOnly.lowercase()]?.let { return it }
+            fullDesignationMap[alphanumericKey]?.let { return it }
+            officialDesignations.find { it.designation.equals(clean, ignoreCase = true) }?.designation?.let { return it }
+            officialDesignations.find { it.designation.equals(desigOnly, ignoreCase = true) }?.designation?.let { return it }
+
+            val desigRowNum = extractRowNumberInRange(clean, 100, 199)
+            if (desigRowNum != null && desigRowNum in 1..officialDesignations.size) {
+                return officialDesignations[desigRowNum - 1].designation
+            }
+
+            return clean
         }
 
         fun cleanAndFormatDate(rawDate: String): String {
@@ -244,3 +271,26 @@ fun Route.newJoiningRouting() {
         call.respond(HttpStatusCode.OK, employeeList)
     }
 }
+
+// Extract a 1-based row number ONLY from tokens in the allowed range:
+        // - Designation: 100..199 -> returns (code - 100), e.g., 108 -> 8
+        // - Branch:      200..299 -> returns (code - 200), e.g., 209 -> 9
+        // Supported delimiters: spaces, comma (,), hyphen (-), [], {}
+        fun extractRowNumberInRange(rawText: String, minCode: Int, maxCode: Int): Int? {
+            val clean = rawText.trim()
+            if (clean.isBlank()) return null
+
+            val tokens = clean
+                .split(Regex("[\\s,\\-\\[\\]\\{\\}]+"))
+                .map { it.trim() }
+                .filter { it.matches(Regex("^\\d{3}$")) }
+
+            for (tok in tokens) {
+                val code = tok.toIntOrNull() ?: continue
+                if (code in minCode..maxCode) {
+                    val rowNum = code - minCode
+                    if (rowNum > 0) return rowNum
+                }
+            }
+            return null
+        }
