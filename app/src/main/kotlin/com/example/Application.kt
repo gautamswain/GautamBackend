@@ -788,6 +788,13 @@ configureRawDocRoutes(driveService)
             }
         }
 
+post("/api/turso/refresh-reports") {
+    ReportMeService.triggerAsync()
+    call.respond(HttpStatusCode.OK, mapOf("status" to "Report update triggered"))
+}
+
+
+
         // 6. Add Event Route
         post("/api/add-event") {
             var date = ""
