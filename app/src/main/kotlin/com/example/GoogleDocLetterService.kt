@@ -337,9 +337,16 @@ object GoogleDocLetterService {
         val effectiveBranch = row.dBranch?.takeIf { it.isNotBlank() } ?: emp.branch
         val effectiveDesignation = row.promoTo?.takeIf { it.isNotBlank() } ?: emp.designation
         val effectiveAddress = formatAddressForLetter(row.address?.takeIf { it.isNotBlank() } ?: emp.presentAddress)
-        val effectiveDolOrWef = row.dol?.takeIf { it.isNotBlank() }
-            ?: row.wef?.takeIf { it.isNotBlank() }
-            ?: resolvedWef.ifBlank { emp.dol }
+        val effectiveDolOrWef = if (row.letter.trim() == "51") {
+            row.dol?.takeIf { it.isNotBlank() }
+                ?: emp.dol.takeIf { it.isNotBlank() }
+                ?: row.wef?.takeIf { it.isNotBlank() }
+                ?: resolvedWef
+        } else {
+            row.dol?.takeIf { it.isNotBlank() }
+                ?: row.wef?.takeIf { it.isNotBlank() }
+                ?: resolvedWef.ifBlank { emp.dol }
+        }
         val interviewDate = BulkLetterService.calculateInterviewDate(emp.doj).ifBlank { emp.doj }
 
         val amountLong = emp.salary.trim()

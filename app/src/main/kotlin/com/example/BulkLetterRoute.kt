@@ -503,10 +503,17 @@ object BulkLetterService {
 
         val effectiveAddress = row.address?.takeIf { it.isNotBlank() } ?: emp.presentAddress
         val formattedAddress = formatAddressForLetter(effectiveAddress)
-        val effectiveDolOrWef = row.dol?.takeIf { it.isNotBlank() }
-            ?: row.wef?.takeIf { it.isNotBlank() }
-            ?: resolvedWef.takeIf { it.isNotBlank() }
-            ?: emp.dol
+       val effectiveDolOrWef = if (row.letter.trim() == "51") {
+            row.dol?.takeIf { it.isNotBlank() }
+                ?: emp.dol.takeIf { it.isNotBlank() }
+                ?: row.wef?.takeIf { it.isNotBlank() }
+                ?: resolvedWef
+        } else {
+            row.dol?.takeIf { it.isNotBlank() }
+                ?: row.wef?.takeIf { it.isNotBlank() }
+                ?: resolvedWef.takeIf { it.isNotBlank() }
+                ?: emp.dol
+        }
 
         val wefVal = row.wef?.takeIf { it.isNotBlank() } ?: resolvedWef.ifBlank { "WEF Missing" }
 
