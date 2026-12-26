@@ -9,7 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.JsonPrimitive
 import java.net.HttpURLConnection
 import java.sql.Connection
 
@@ -46,7 +46,8 @@ data class MasterDataUpdateResponse(
     val totalRows: Int,
     val updatedRows: Int,
     val previews: List<RowDiffPreview>,
-    val errors: List<String> = emptyList()
+    val errors: List<String> = emptyList(),
+    val rowStatuses: Map<String, String> = emptyMap()
 )
 
 private fun triggerReportMeServiceAsync() {
@@ -125,13 +126,17 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
             }
 
             val conn = dbConnectionProvider()
-
             val previews = mutableListOf<RowDiffPreview>()
             val errors = mutableListOf<String>()
+            val rowStatuses = linkedMapOf<String, String>()
             var updatedCount = 0
 
             try {
-                // Inspect valid canonical columns in MasterData
+                // 1. Load official branches & designations once for MasterDataValidator
+                val officialBranches = MasterDataRepository.getOfficialBranches()
+                val officialDesignations = MasterDataRepository.getOfficialDesignations()
+
+                // 2. Inspect valid canonical columns in MasterData
                 val validCols = mutableSetOf<String>()
                 val colAliasMap = mutableMapOf<String, String>() // lowercase -> actual canonical column name
                 conn.createStatement().use { stmt ->
@@ -216,8 +221,44 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                     return null
                 }
 
+                // 3. Strict Header Check across all submitted keys before touching DB
+                val invalidHeaders = mutableSetOf<String>()
                 for (row in req.rows) {
-                    val cleanCode = row.code.trim()
+                    for (rawCol in row.updates.keys) {
+                        val colLower = rawCol.trim().lowercase()
+                        if (colLower in setOf("code_2", "a3", "code", "id")) continue
+                        val resolved = resolveColumn(rawCol)
+                        if (resolved == null || !resolved.matches(Regex("^[a-zA-Z0-9_]+$"))) {
+                            invalidHeaders.add(rawCol)
+                        }
+                    }
+                }
+                if (invalidHeaders.isNotEmpty()) {
+                    conn.close()
+                    val msg = "Invalid column header(s): ${invalidHeaders.joinToString(", ")}. Update cancelled."
+                    call.respond(HttpStatusCode.BadRequest, mapOf("error" to msg))
+                    return@post
+                }
+
+                // 4. Canonicalize row maps and run in-batch duplicate check (Aadhaar, PAN, Bank Account)
+                val normalizedBatch = mutableListOf<Pair<String, Map<String, String>>>()
+                for (row in req.rows) {
+                    val cleanCode = row.code.trim().uppercase()
+                    if (cleanCode.isBlank()) continue
+                    val mappedFields = linkedMapOf<String, String>()
+                    for ((rawCol, rawVal) in row.updates) {
+                        val resolvedCol = resolveColumn(rawCol) ?: continue
+                        if (rawVal.isNotBlank()) {
+                            mappedFields[resolvedCol] = rawVal.trim()
+                        }
+                    }
+                    normalizedBatch.add(cleanCode to mappedFields)
+                }
+
+                val batchDupErrors = MasterDataValidator.checkBatchDuplicates(normalizedBatch)
+
+                // 5. Validate each row with MasterDataValidator and update Turso
+                for ((cleanCode, mappedFields) in normalizedBatch) {
                     if (cleanCode.isBlank()) {
                         errors.add("Skipped row with blank code")
                         continue
@@ -237,8 +278,8 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                                     val col = meta.getColumnName(i).trim().lowercase()
                                     val v = rs.getString(i)?.trim().orEmpty()
                                     existingMap[col] = v
-                                    if (col in setOf("employee_name_3", "name")) {
-                                        if (v.isNotBlank()) empName = v
+                                    if (col in setOf("employee_name_3", "name") && v.isNotBlank()) {
+                                        empName = v
                                     }
                                 }
                             }
@@ -246,49 +287,65 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                     }
 
                     if (existingMap.isEmpty()) {
-                        errors.add("Employee code '$cleanCode' not found in MasterData")
+                        val err = "Error: Employee code '$cleanCode' not found in MasterData"
+                        errors.add(err)
+                        rowStatuses[cleanCode] = err
+                        continue
+                    }
+
+                    // Run shared MasterDataValidator (format + Verhoeff Aadhaar + strict DB lookups + DB duplicates)
+                    val validation = MasterDataValidator.validateRow(
+                        conn = conn,
+                        empCode = cleanCode,
+                        fields = mappedFields,
+                        officialBranches = officialBranches,
+                        officialDesignations = officialDesignations
+                    )
+
+                    val rowErrs = mutableListOf<String>()
+                    rowErrs.addAll(validation.errors)
+                    batchDupErrors[cleanCode]?.let { rowErrs.addAll(it) }
+
+                    if (rowErrs.isNotEmpty()) {
+                        val errMsg = "Error: " + rowErrs.distinct().joinToString("; ")
+                        errors.add("$cleanCode -> $errMsg")
+                        rowStatuses[cleanCode] = errMsg
                         continue
                     }
 
                     val diffs = mutableListOf<FieldDiffItem>()
-                    val validUpdates = mutableMapOf<String, String>()
+                    val finalUpdates = linkedMapOf<String, String>()
 
-                    for ((rawCol, rawVal) in row.updates) {
-                        val colLower = rawCol.trim().lowercase()
-                        if (colLower in setOf("code_2", "a3", "code", "id")) {
-                            errors.add("Update blocked for primary identity column '$rawCol' on code '$cleanCode'")
-                            continue
-                        }
-
-                        val resolvedCol = resolveColumn(rawCol)
-                        if (resolvedCol == null || !resolvedCol.matches(Regex("^[a-zA-Z0-9_]+$"))) {
-                            errors.add("Unknown or invalid column '$rawCol' for code '$cleanCode'")
-                            continue
-                        }
-
-                        val oldVal = existingMap[resolvedCol.lowercase()].orEmpty()
-                        val newVal = rawVal.trim()
-
-                        if (oldVal != newVal) {
-                            diffs.add(FieldDiffItem(column = resolvedCol, oldValue = oldVal, newValue = newVal))
-                            validUpdates[resolvedCol] = newVal
+                    for ((col, cleanedNewVal) in validation.validUpdates) {
+                        val oldVal = existingMap[col.lowercase()].orEmpty()
+                        if (oldVal != cleanedNewVal) {
+                            diffs.add(FieldDiffItem(column = col, oldValue = oldVal, newValue = cleanedNewVal))
+                            finalUpdates[col] = cleanedNewVal
                         }
                     }
 
-                    if (diffs.isNotEmpty()) {
-                        previews.add(RowDiffPreview(code = cleanCode, employeeName = empName, diffs = diffs))
+                    if (diffs.isEmpty()) {
+                        rowStatuses[cleanCode] = "Complete (No changes)"
+                        continue
+                    }
 
-                        if (!req.dryRun && validUpdates.isNotEmpty()) {
-                            val setClause = validUpdates.keys.joinToString(", ") { "\"$it\" = ?" }
-                            val updateSql = "UPDATE MasterData SET $setClause WHERE LOWER(TRIM(Code_2)) = LOWER(TRIM(?))"
-                            val args = validUpdates.values.toList() + cleanCode
-                            val (ok, resp) = executeTursoHttpSql(updateSql, args)
-                            if (!ok) {
-                                errors.add("Failed to update $cleanCode: $resp")
-                            } else {
-                                updatedCount++
-                            }
+                    previews.add(RowDiffPreview(code = cleanCode, employeeName = empName, diffs = diffs))
+
+                    if (!req.dryRun && finalUpdates.isNotEmpty()) {
+                        val setClause = finalUpdates.keys.joinToString(", ") { "\"$it\" = ?" }
+                        val updateSql = "UPDATE MasterData SET $setClause WHERE LOWER(TRIM(Code_2)) = LOWER(TRIM(?))"
+                        val args = finalUpdates.values.toList() + cleanCode
+                        val (ok, resp) = executeTursoHttpSql(updateSql, args)
+                        if (!ok) {
+                            val errMsg = "Error: Failed to update $cleanCode ($resp)"
+                            errors.add(errMsg)
+                            rowStatuses[cleanCode] = errMsg
+                        } else {
+                            updatedCount++
+                            rowStatuses[cleanCode] = "Complete"
                         }
+                    } else {
+                        rowStatuses[cleanCode] = "Valid (Dry Run)"
                     }
                 }
 
@@ -304,7 +361,8 @@ fun Route.masterDataUpdateRoutes(dbConnectionProvider: () -> Connection) {
                     totalRows = req.rows.size,
                     updatedRows = updatedCount,
                     previews = previews,
-                    errors = errors
+                    errors = errors,
+                    rowStatuses = rowStatuses
                 )
                 call.respond(HttpStatusCode.OK, resp)
             } catch (t: Throwable) {
