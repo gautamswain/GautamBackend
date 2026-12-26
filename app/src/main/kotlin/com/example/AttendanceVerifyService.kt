@@ -4,6 +4,9 @@ import io.ktor.http.*
 import kotlinx.serialization.Serializable
 import java.sql.Connection
 import java.sql.ResultSet
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.YearMonth
 
 @Serializable
 data class AttendanceVerifyInput(
@@ -22,7 +25,11 @@ data class AttendanceVerifySingleResult(
     val salary: String = "",
     val mismatches: List<String> = emptyList(),
     val salaryHistory: String = "",
-    val saltier: String = ""
+    val saltier: String = "",
+    val presentDays: Int = 0,
+    val weeklyOff: Int = 0,
+    val holidays: Int = 0,
+    val totalPaidDays: Int = 0
 )
 
 @Serializable
@@ -30,8 +37,15 @@ data class AttendanceVerifyResponse(
     val results: List<AttendanceVerifySingleResult>
 )
 
+data class MonthlyAttendanceDays(
+    val presentDays: Int,
+    val weeklyOff: Int,
+    val holidays: Int,
+    val totalPaidDays: Int
+)
+
 object AttendanceVerifyService {
-    private fun parseAnyDate(raw: String?): java.time.LocalDate? {
+    private fun parseAnyDate(raw: String?): LocalDate? {
         val clean = raw?.trim().orEmpty()
         if (clean.isBlank()) return null
         val formatters = listOf(
@@ -47,13 +61,52 @@ object AttendanceVerifyService {
         )
         for (fmt in formatters) {
             try {
-                return java.time.LocalDate.parse(clean.take(10), fmt)
+                return LocalDate.parse(clean.take(10), fmt)
             } catch (_: Exception) {}
         }
         try {
-            return java.time.LocalDate.parse(clean.take(10))
+            return LocalDate.parse(clean.take(10))
         } catch (_: Exception) {}
         return null
+    }
+
+    private fun calculateAttendanceFromDoj(
+        year: Int,
+        month: Int,
+        rawDoj: String?,
+        holidayDates: Set<LocalDate>
+    ): MonthlyAttendanceDays {
+        val ym = YearMonth.of(year, month)
+        val monthStart = ym.atDay(1)
+        val monthEnd = ym.atEndOfMonth()
+
+        val parsedDoj = parseAnyDate(rawDoj)
+        val effectiveStart = when {
+            parsedDoj == null || parsedDoj.isBefore(monthStart) -> monthStart
+            parsedDoj.isAfter(monthEnd) -> return MonthlyAttendanceDays(0, 0, 0, 0)
+            else -> parsedDoj
+        }
+
+        var presentDays = 0
+        var weeklyOff = 0
+        var holidayCount = 0
+
+        var d = effectiveStart
+        while (!d.isAfter(monthEnd)) {
+            when {
+                d.dayOfWeek == DayOfWeek.SUNDAY -> weeklyOff++
+                d in holidayDates -> holidayCount++
+                else -> presentDays++
+            }
+            d = d.plusDays(1)
+        }
+
+        return MonthlyAttendanceDays(
+            presentDays = presentDays,
+            weeklyOff = weeklyOff,
+            holidays = holidayCount,
+            totalPaidDays = presentDays + weeklyOff + holidayCount
+        )
     }
 
     private fun datesMatch(inputDoj: String, dbDoj: String): Boolean {
@@ -100,7 +153,7 @@ object AttendanceVerifyService {
         )
         for (fmt in formatters) {
             try {
-                val parsed = java.time.LocalDate.parse(clean.take(10), fmt)
+                val parsed = LocalDate.parse(clean.take(10), fmt)
                 return parsed.format(java.time.format.DateTimeFormatter.ofPattern("MMM-yyyy", java.util.Locale.ENGLISH))
             } catch (_: Exception) {}
         }
@@ -188,7 +241,13 @@ object AttendanceVerifyService {
         return historyMap
     }
 
-    fun verify(conn: Connection, inputs: List<AttendanceVerifyInput>): AttendanceVerifyResponse {
+    fun verify(
+        conn: Connection,
+        inputs: List<AttendanceVerifyInput>,
+        year: Int = 2026,
+        month: Int = 12,
+        holidayDates: Set<LocalDate> = setOf(LocalDate.of(2026, 12, 25))
+    ): AttendanceVerifyResponse {
         val results = mutableListOf<AttendanceVerifySingleResult>()
         val codes = inputs.map { it.code.trim().uppercase() }.filter { it.isNotBlank() }.distinct()
         val historyMap = fetchLastThreeSalaryHistory(conn, codes)
@@ -263,13 +322,25 @@ object AttendanceVerifyService {
             val salaryHistory = historyMap[cleanCode.uppercase()].orEmpty()
             val saltier = fetchSaltier(conn, d.designation, d.department)
 
+            // Calculate exact working days, Sundays, and holidays from DB DOJ (falls back to input DOJ)
+            val attDays = calculateAttendanceFromDoj(
+                year = year,
+                month = month,
+                rawDoj = d.dojInAdhikar.ifBlank { input.doj },
+                holidayDates = holidayDates
+            )
+
             results.add(
                 AttendanceVerifySingleResult(
                     code = cleanCode,
                     salary = salary,
                     mismatches = mismatches,
                     salaryHistory = salaryHistory,
-                    saltier = saltier
+                    saltier = saltier,
+                    presentDays = attDays.presentDays,
+                    weeklyOff = attDays.weeklyOff,
+                    holidays = attDays.holidays,
+                    totalPaidDays = attDays.totalPaidDays
                 )
             )
         }
