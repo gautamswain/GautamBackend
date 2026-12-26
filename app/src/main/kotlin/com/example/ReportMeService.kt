@@ -202,7 +202,7 @@ object ReportMeService {
         return list1b.filter { it !in setA }.distinct()
     }
 
-    // 1f (Branchwise) & 1g (Head Office) — STRICT exact match only (skips name mismatches)
+    // 1f (Branchwise) & 1g (Head Office) — 100% Dynamic from BranchDetails & Designation tables
     fun Branchwisedata(conn: Connection, activeCodes: List<String>): Pair<List<BranchSummaryReportItem>, List<HeadOfficeDeptReportItem>> {
         val activeSet = activeCodes.map { it.trim().uppercase() }.toSet()
 
@@ -210,33 +210,7 @@ object ReportMeService {
             return name.trim().lowercase().replace(Regex("\\s+"), " ")
         }
 
-        // Exact Head Office Department map (strict — no "Others" fallback, no guessing)
-        val exactHoDepts = mapOf(
-            "management" to Pair(1, "Management"),
-            "operations" to Pair(2, "Operations"),
-            "human resource" to Pair(3, "Human Resource"),
-            "accounts" to Pair(4, "Accounts"),
-            "mis" to Pair(5, "MIS"),
-            "audit" to Pair(6, "Audit"),
-            "credit" to Pair(7, "Credit"),
-            "training" to Pair(8, "Training"),
-            "telecaller" to Pair(9, "Telecaller"),
-            "administration" to Pair(10, "Administration")
-        )
-
-        // Exact Designation rank map (strict — no partial/contains matching)
-        val exactDesigRanks = mapOf(
-            "credit officer" to 1,
-            "senior credit officer" to 2,
-            "assistant branch manager" to 3,
-            "branch manager" to 4,
-            "sr. branch manager" to 4,
-            "area manager" to 5,
-            "senior area manager" to 5,
-            "cluster manager" to 6
-        )
-
-        // 1. Load exact official branch names from BranchDetails
+        // 1. Load exact official branch names dynamically from BranchDetails
         val branchInfoMap = mutableMapOf<String, Pair<Int, String>>()
         conn.createStatement().use { branchStmt ->
             try {
@@ -254,11 +228,55 @@ object ReportMeService {
             }
         }
 
-        val groupedByBranch = mutableMapOf<String, MutableList<Pair<Int, MasterDataDto>>>()
+        // 2. Load exact official Designations & Departments dynamically from Designation table
+        data class DesigMeta(val slno: Int, val officialDesig: String, val shtcode: String)
+        val desigMap = mutableMapOf<String, DesigMeta>()
+        val deptMap = mutableMapOf<String, Pair<Int, String>>() // normalizedDept -> Pair(rank, officialDeptName)
+        var nextDeptRank = 1
+
+        conn.createStatement().use { desigStmt ->
+            try {
+                val rs = desigStmt.executeQuery("SELECT * FROM Designation")
+                val meta = rs.metaData
+                val colNames = (1..meta.columnCount).map {
+                    (meta.getColumnLabel(it) ?: meta.getColumnName(it) ?: "").lowercase()
+                }
+
+                fun getSafe(vararg candidates: String, fallbackIdx: Int): String {
+                    for (c in candidates) {
+                        val idx = colNames.indexOf(c.lowercase())
+                        if (idx != -1) return (rs.getString(idx + 1) ?: "").trim()
+                    }
+                    return if (fallbackIdx <= meta.columnCount) (rs.getString(fallbackIdx) ?: "").trim() else ""
+                }
+
+                while (rs.next()) {
+                    val slnoVal = getSafe("slno", "Designationslno", fallbackIdx = 2).toIntOrNull() ?: 9999
+                    val desigName = getSafe("designation", fallbackIdx = 3)
+                    val deptName = getSafe("department", fallbackIdx = 6)
+                    val shtCode = getSafe("shtcode", fallbackIdx = 7).uppercase()
+
+                    if (desigName.isNotBlank()) {
+                        desigMap[normalizeName(desigName)] = DesigMeta(slnoVal, desigName, shtCode)
+                    }
+                    if (deptName.isNotBlank()) {
+                        val normDept = normalizeName(deptName)
+                        if (!deptMap.containsKey(normDept)) {
+                            deptMap[normDept] = Pair(nextDeptRank++, deptName)
+                        }
+                    }
+                }
+                rs.close()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+
+        val groupedByBranch = mutableMapOf<String, MutableList<Pair<DesigMeta, MasterDataDto>>>()
         val branchSlnoLookup = mutableMapOf<String, Int>()
         val groupedByHoDept = mutableMapOf<Pair<Int, String>, MutableList<MasterDataDto>>()
 
-        // 2. Process MasterData active staff — STRICT exact match only
+        // 3. Process MasterData active staff — strictly matched against DB tables only
         conn.createStatement().use { empStmt ->
             val seenIds = mutableSetOf<String>()
             try {
@@ -285,25 +303,24 @@ object ReportMeService {
                     val dto = rawDto.copy(salaryHistory = last24SalaryHistory)
 
                     if (branchNorm == "head office") {
-                        // 1g: Strict Department match only
-                        val deptKey = exactHoDepts[deptNorm]
+                        // 1g: Strict match against Designation table's departments
+                        val deptKey = deptMap[deptNorm]
                         if (deptKey == null) {
-                            println("REPORTME SKIP (1g Dept mismatch): $empId -> dept='${rawDto.department}'")
+                            println("REPORTME SKIP (1g Dept not in Designation table): $empId -> dept='${rawDto.department}'")
                             continue
                         }
                         groupedByHoDept.getOrPut(deptKey) { mutableListOf() }.add(dto)
                     } else {
-                        // 1f: Strict Branch match only
+                        // 1f: Strict match against BranchDetails & Designation tables
                         val branchMeta = branchInfoMap[branchNorm]
                         if (branchMeta == null) {
-                            println("REPORTME SKIP (1f Branch mismatch): $empId -> branch='${rawDto.branchName}'")
+                            println("REPORTME SKIP (1f Branch not in BranchDetails): $empId -> branch='${rawDto.branchName}'")
                             continue
                         }
 
-                        // 1f: Strict Designation match only
-                        val desigRank = exactDesigRanks[desNorm]
-                        if (desigRank == null) {
-                            println("REPORTME SKIP (1f Designation mismatch): $empId -> desig='${rawDto.designation}'")
+                        val desigMeta = desigMap[desNorm]
+                        if (desigMeta == null) {
+                            println("REPORTME SKIP (1f Designation not in Designation table): $empId -> desig='${rawDto.designation}'")
                             continue
                         }
 
@@ -312,7 +329,7 @@ object ReportMeService {
                         branchSlnoLookup[officialBranchName] = slno
 
                         groupedByBranch.getOrPut(officialBranchName) { mutableListOf() }
-                            .add(Pair(desigRank, dto))
+                            .add(Pair(desigMeta, dto))
                     }
                 }
                 empRs.close()
@@ -321,26 +338,26 @@ object ReportMeService {
             }
         }
 
-        // 3a. 1f Final Branch List (Sorted by slno & designation rank)
+        // 4a. 1f Final Branch List (Sorted by Branch slno & Designation slno)
         val finalBranchSummaryList = groupedByBranch.entries
             .sortedBy { branchSlnoLookup[it.key] ?: 9999 }
-            .map { (branchName, staffWithRanks) ->
-                val sortedStaffPairs = staffWithRanks.sortedBy { it.first }
-                val sortedStaffList = sortedStaffPairs.map { it.second }
+            .map { (branchName, staffWithMeta) ->
+                val sortedPairs = staffWithMeta.sortedBy { it.first.slno }
+                val sortedStaffList = sortedPairs.map { it.second }
 
                 BranchSummaryReportItem(
                     branchName = branchName,
-                    clusterManagerCount = sortedStaffPairs.count { it.first == 6 },
-                    areaManagerCount = sortedStaffPairs.count { it.first == 5 },
-                    branchManagerCount = sortedStaffPairs.count { it.first == 4 },
-                    assistantBranchManagerCount = sortedStaffPairs.count { it.first == 3 },
-                    seniorCreditOfficerCount = sortedStaffPairs.count { it.first == 2 },
-                    creditOfficerCount = sortedStaffPairs.count { it.first == 1 },
+                    clusterManagerCount = sortedPairs.count { it.first.shtcode == "CM" || normalizeName(it.first.officialDesig).contains("cluster manager") },
+                    areaManagerCount = sortedPairs.count { it.first.shtcode in setOf("AM", "SAM") || normalizeName(it.first.officialDesig).contains("area manager") },
+                    branchManagerCount = sortedPairs.count { it.first.shtcode in setOf("BM", "SBM", "BI") || normalizeName(it.first.officialDesig).contains("branch manager") || normalizeName(it.first.officialDesig) == "branch incharge" },
+                    assistantBranchManagerCount = sortedPairs.count { it.first.shtcode == "ABM" || normalizeName(it.first.officialDesig).contains("assistant branch manager") },
+                    seniorCreditOfficerCount = sortedPairs.count { it.first.shtcode == "SCO" || normalizeName(it.first.officialDesig).contains("senior credit officer") },
+                    creditOfficerCount = sortedPairs.count { it.first.shtcode == "CO" || normalizeName(it.first.officialDesig) == "credit officer" },
                     staffList = sortedStaffList
                 )
             }
 
-        // 3b. 1g Final Head Office Department List (Sorted by department rank, staff sorted by numeric salary_code_47 ascending)
+        // 4b. 1g Final Head Office Department List (Sorted by department rank, staff sorted by numeric salary_code_47 ascending)
         val finalHeadOfficeDeptList = groupedByHoDept.entries
             .sortedBy { it.key.first }
             .map { (deptPair, staffList) ->
