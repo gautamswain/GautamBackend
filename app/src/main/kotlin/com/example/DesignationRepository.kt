@@ -22,13 +22,13 @@ object DesignationRepository {
                 while (rs.next()) {
                     list.add(
                         DesignationEntity(
-                            slno = rs.getString("Designationslno") ?: rs.getString(1) ?: "",
-                            designation = rs.getString("designation") ?: rs.getString(2) ?: "",
-                            tier = rs.getString("tier") ?: rs.getString(3) ?: "",
-                            degcode = rs.getString("degcode") ?: rs.getString(4) ?: "",
-                            department = rs.getString("department") ?: rs.getString(5) ?: "",
-                            shtcode = rs.getString("shtcode") ?: rs.getString(6) ?: ""
-                        )
+    slno = rs.getString("slno") ?: rs.getString(2) ?: "",
+    designation = rs.getString("designation") ?: rs.getString(3) ?: "",
+    tier = rs.getString("tier") ?: rs.getString(4) ?: "",
+    degcode = rs.getString("degcode") ?: rs.getString(5) ?: "",
+    department = rs.getString("department") ?: rs.getString(6) ?: "",
+    shtcode = rs.getString("shtcode") ?: rs.getString(7) ?: ""
+)
                     )
                 }
                 rs.close()
